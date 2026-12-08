@@ -1,0 +1,2884 @@
+diff --git a/cmd/bench/benchmarker.go b/cmd/bench/benchmarker.go
+index 9569d8b..e05fcde 100644
+--- a/cmd/bench/benchmarker.go
++++ b/cmd/bench/benchmarker.go
+@@ -7,6 +7,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/isucon/isucandar/agent"
+@@ -73,7 +74,8 @@ type benchmarker struct {
+ 	viewerReportSem  *semaphore.Weighted
+ 	spammerSem       *semaphore.Weighted
+ 	attackSem        *semaphore.Weighted
+-	attackParallelis int
++	attackParallelis atomic.Int64
++	capacityChanged  chan struct{}
+ 
+ 	// login
+ 	streamerLoginSem     *semaphore.Weighted
+@@ -120,7 +122,7 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 	counter.Set(ViewerSpamScenario, 1)
+ 	counter.Set(AggressiveStreamerModerateScenario, 1)
+ 
+-	return &benchmarker{
++	b := &benchmarker{
+ 		contestantLogger:       contestantLogger,
+ 		streamerSem:            semaphore.NewWeighted(weight),
+ 		moderatorSem:           semaphore.NewWeighted(weight),
+@@ -128,7 +130,7 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 		viewerReportSem:        semaphore.NewWeighted(weight),
+ 		spammerSem:             semaphore.NewWeighted(weight * 2), // 視聴者の２倍はスパム投稿者が潜んでいる
+ 		attackSem:              semaphore.NewWeighted(512),        // 攻撃を段階的に大きくする最大値
+-		attackParallelis:       2,
++		capacityChanged:        make(chan struct{}, 1),
+ 		streamerLoginSem:       semaphore.NewWeighted(weight),
+ 		streamerLoginCounter:   new(LoginCounter),
+ 		viewerLoginSem:         semaphore.NewWeighted(weight),
+@@ -141,6 +143,8 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 		startAt:                time.Now(),
+ 		scenarioCounter:        score.NewScore(ctx),
+ 	}
++	b.attackParallelis.Store(2)
++	return b
+ }
+ 
+ func (b *benchmarker) ScenarioCounter() score.ScoreTable {
+@@ -227,7 +231,17 @@ func (b *benchmarker) loadAttackHTTPClient() *http.Client {
+ 	}
+ }
+ 
++// Wake the dispatcher after a release or a change in the DNS semaphore weight.
++// Multiple notifications can coalesce because every pass checks every semaphore.
++func (b *benchmarker) notifyCapacity() {
++	select {
++	case b.capacityChanged <- struct{}{}:
++	default:
++	}
++}
++
+ func (b *benchmarker) loadAttack(ctx context.Context, asize int64, httpClient *http.Client, loadLimiter *rate.Limiter) error {
++	defer b.notifyCapacity()
+ 	defer b.attackSem.Release(asize)
+ 
+ 	defer b.scenarioCounter.Add(DnsWaterTortureAttackScenario)
+@@ -249,14 +263,15 @@ loop:
+ 			failRate := float64(benchscore.NumDNSFailed()) / float64(benchscore.NumResolves()+benchscore.NumDNSFailed()+1)
+ 			avg := float64(benchscore.NumResolves()-prevNumResolved) / 2.0
+ 			prevNumResolved = benchscore.NumResolves()
+-			if failRate < 0.01 && avg/float64(b.attackParallelis) > 50.0 {
+-				new := int(float64(b.attackParallelis) * 1.5)
++			if failRate < 0.01 && avg/float64(b.attackParallelis.Load()) > 50.0 {
++				new := int(float64(b.attackParallelis.Load()) * 1.5)
+ 				if new > 15 {
+ 					new = 15
+ 				}
+-				if new != b.attackParallelis {
++				if int64(new) != b.attackParallelis.Load() {
+ 					b.contestantLogger.Info("DNS水責め負荷が上昇します", zap.Int("parallelis", new))
+-					b.attackParallelis = new
++					b.attackParallelis.Store(int64(new))
++					b.notifyCapacity()
+ 				}
+ 			}
+ 		case <-ctx.Done():
+@@ -266,6 +281,7 @@ loop:
+ }
+ 
+ func (b *benchmarker) loadStreamer(ctx context.Context) error {
++	defer b.notifyCapacity()
+ 	defer b.streamerSem.Release(1)
+ 
+ 	if err := scenario.BasicStreamerColdReserveScenario(ctx, b.contestantLogger, b.streamerClientPool, b.livestreamPool); err != nil {
+@@ -279,6 +295,7 @@ func (b *benchmarker) loadStreamer(ctx context.Context) error {
+ 
+ // moderateが成功するなら可能な限り高速にmoderationしなければならない
+ func (b *benchmarker) loadModerator(ctx context.Context) error {
++	defer b.notifyCapacity()
+ 	defer b.moderatorSem.Release(1)
+ 
+ 	if err := scenario.BasicStreamerModerateScenario(ctx, b.contestantLogger, b.streamerClientPool); err != nil {
+@@ -290,6 +307,7 @@ func (b *benchmarker) loadModerator(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadViewer(ctx context.Context) error {
++	defer b.notifyCapacity()
+ 	defer b.viewerSem.Release(1)
+ 
+ 	if err := scenario.BasicViewerScenario(ctx, b.contestantLogger, b.viewerClientPool, b.livestreamPool); err != nil {
+@@ -301,6 +319,7 @@ func (b *benchmarker) loadViewer(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadViewerReport(ctx context.Context) error {
++	defer b.notifyCapacity()
+ 	defer b.viewerReportSem.Release(1)
+ 
+ 	time.Sleep(1 * time.Second) // XXX: report回りすぎ抑止
+@@ -313,6 +332,7 @@ func (b *benchmarker) loadViewerReport(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadSpammer(ctx context.Context) error {
++	defer b.notifyCapacity()
+ 	defer b.spammerSem.Release(1)
+ 
+ 	var spammerGrp sync.WaitGroup
+@@ -359,7 +379,15 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 	loadAttackLimiter := rate.NewLimiter(rate.Limit(3000), 1)
+ 	go func() { b.loadAttackCoordinator(ctx) }()
+ 
++	canDispatch := true
+ 	for {
++		if !canDispatch {
++			select {
++			case <-b.capacityChanged:
++			case <-ctx.Done():
++			}
++		}
++		canDispatch = false
+ 		select {
+ 		case <-ctx.Done():
+ 			b.contestantLogger.Info("ベンチマーク走行を停止します")
+@@ -370,6 +398,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 			return err
+ 		default:
+ 			if ok := b.streamerSem.TryAcquire(1); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -377,6 +406,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.viewerSem.TryAcquire(1); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -384,6 +414,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.viewerReportSem.TryAcquire(1); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -391,6 +422,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.moderatorSem.TryAcquire(1); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -398,14 +430,16 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.spammerSem.TryAcquire(1); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+ 					b.loadSpammer(childCtx)
+ 				}()
+ 			}
+-			asize := int64(512.0 / float64(b.attackParallelis))
++			asize := int64(512.0 / float64(b.attackParallelis.Load()))
+ 			if ok := b.attackSem.TryAcquire(asize); ok {
++				canDispatch = true
+ 				wg.Add(1)
+ 				asize := asize
+ 				go func() {
+diff --git a/cmd/bench/main.go b/cmd/bench/main.go
+index c7f5daa..5796c71 100644
+--- a/cmd/bench/main.go
++++ b/cmd/bench/main.go
+@@ -4,6 +4,7 @@ import (
+ 	"log"
+ 	"math/rand"
+ 	"os"
++	"runtime/debug"
+ 	"time"
+ 
+ 	"github.com/urfave/cli"
+@@ -15,6 +16,14 @@ func init() {
+ }
+ 
+ func main() {
++	// The benchmark VM has enough memory to amortize garbage collection over
++	// larger allocation batches. Explicit runtime settings take precedence.
++	if _, set := os.LookupEnv("GOGC"); !set {
++		debug.SetGCPercent(500)
++	}
++	if _, set := os.LookupEnv("GOMEMLIMIT"); !set {
++		debug.SetMemoryLimit(3200 << 20)
++	}
+ 	os.Exit(cliMain())
+ }
+ 
+diff --git a/internal/scheduler/reservation_scheduler.go b/internal/scheduler/reservation_scheduler.go
+index edbf49b..1ffe7f8 100644
+--- a/internal/scheduler/reservation_scheduler.go
++++ b/internal/scheduler/reservation_scheduler.go
+@@ -37,6 +37,7 @@ type ReservationScheduler struct {
+ 	intTreeMu     sync.Mutex
+ 	intTreeStates map[int]CommitState
+ 	intervalTree  *interval.IntTree
++	matches       map[[2]int64][]interval.IntInterface
+ 
+ 	// 成功した予約を覚えておく
+ 	// 最終的にfinalcheckの突合に使う
+@@ -59,6 +60,7 @@ func mustNewReservationScheduler(baseAt int64, numSlots int64, hours int) *Reser
+ 		intervalTempertures: intervalTempertures,
+ 		intTreeStates:       make(map[int]CommitState),
+ 		intervalTree:        &interval.IntTree{},
++		matches:             make(map[[2]int64][]interval.IntInterface),
+ 	}
+ }
+ 
+@@ -73,6 +75,22 @@ func (r *ReservationScheduler) loadReservations(reservations []*Reservation) {
+ 	// NOTE: 以後、区間木に対する挿入は行われないので逐次呼び出す必要はない
+ 	// AdjustRangeはLLRBノードの範囲(Range)を更新する関数. AdjustRangesはツリーを再帰的にこれを各ノードについて実施していく.
+ 	r.intervalTree.AdjustRanges()
++	clear(r.matches)
++}
++
++// The tree is immutable after loading. Cache only its ordered overlap
++// results. Callers hold intTreeMu and check the live commit state on each use.
++func (r *ReservationScheduler) matchingReservations(query *Interval) []interval.IntInterface {
++	key := [2]int64{query.startAt.Unix(), query.endAt.Unix()}
++	if matches, ok := r.matches[key]; ok {
++		return matches
++	}
++	matches := r.intervalTree.Get(&Reservation{StartAt: key[0], EndAt: key[1]})
++	if len(r.matches) >= 64 {
++		clear(r.matches)
++	}
++	r.matches[key] = matches
++	return matches
+ }
+ 
+ // CommitReservation は、予約追加リクエストが通ったことをintervalTemperturesに記録します
+@@ -115,10 +133,7 @@ func (r *ReservationScheduler) GetHotShortReservation() (*Reservation, error) {
+ 
+ 	for i := 0; i < len(intervals); i++ {
+ 		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
++		founds := r.matchingReservations(interval)
+ 		if len(founds) == 0 {
+ 			lgr.Warnf("GetHotShortReservation: failed to get reservation from interval tree (founds=0)")
+ 			continue
+@@ -160,10 +175,7 @@ func (r *ReservationScheduler) GetHotLongReservation() (*Reservation, error) {
+ 
+ 	for i := 0; i < len(intervals); i++ {
+ 		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
++		founds := r.matchingReservations(interval)
+ 		if len(founds) == 0 {
+ 			lgr.Warnf("GetHotLongReservation: failed to get reservation from interval tree (founds=0)")
+ 			continue
+@@ -205,10 +217,7 @@ func (r *ReservationScheduler) GetColdShortReservation() (*Reservation, error) {
+ 
+ 	for i := 0; i < len(intervals); i++ {
+ 		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
++		founds := r.matchingReservations(interval)
+ 		if len(intervals) == 0 {
+ 			lgr.Warnf("GetColdShortReservation: failed to get reservation from interval tree (founds=0)")
+ 			return nil, fmt.Errorf("no cold short reservation")
+@@ -251,10 +260,7 @@ func (r *ReservationScheduler) GetColdLongReservation() (*Reservation, error) {
+ 
+ 	for i := 0; i < len(intervals); i++ {
+ 		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
++		founds := r.matchingReservations(interval)
+ 		if len(intervals) == 0 {
+ 			lgr.Warnf("GetColdLongReservation: failed to get reservation from interval tree (founds=0)")
+ 			return nil, fmt.Errorf("no cold long reservation")
+diff --git a/internal/utf8check/LICENSE b/internal/utf8check/LICENSE
+new file mode 100644
+index 0000000..e59f14f
+--- /dev/null
++++ b/internal/utf8check/LICENSE
+@@ -0,0 +1,22 @@
++MIT License
++
++Copyright (c) 2019 Yibo Cai
++Copyright 2022 Google LLC
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/internal/utf8check/naive_arm64.c b/internal/utf8check/naive_arm64.c
+new file mode 100644
+index 0000000..9ac871a
+--- /dev/null
++++ b/internal/utf8check/naive_arm64.c
+@@ -0,0 +1,94 @@
++//go:build arm64 && cgo
++
++#include <stdio.h>
++
++/*
++ * http://www.unicode.org/versions/Unicode6.0.0/ch03.pdf - page 94
++ *
++ * Table 3-7. Well-Formed UTF-8 Byte Sequences
++ *
++ * +--------------------+------------+-------------+------------+-------------+
++ * | Code Points        | First Byte | Second Byte | Third Byte | Fourth Byte |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+0000..U+007F     | 00..7F     |             |            |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+0080..U+07FF     | C2..DF     | 80..BF      |            |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+0800..U+0FFF     | E0         | A0..BF      | 80..BF     |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+1000..U+CFFF     | E1..EC     | 80..BF      | 80..BF     |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+D000..U+D7FF     | ED         | 80..9F      | 80..BF     |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+E000..U+FFFF     | EE..EF     | 80..BF      | 80..BF     |             |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+10000..U+3FFFF   | F0         | 90..BF      | 80..BF     | 80..BF      |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+40000..U+FFFFF   | F1..F3     | 80..BF      | 80..BF     | 80..BF      |
++ * +--------------------+------------+-------------+------------+-------------+
++ * | U+100000..U+10FFFF | F4         | 80..8F      | 80..BF     | 80..BF      |
++ * +--------------------+------------+-------------+------------+-------------+
++ */
++
++/* Return 0 - success,  >0 - index(1 based) of first error char */
++int utf8_naive(const unsigned char *data, int len)
++{
++    int err_pos = 1;
++
++    while (len) {
++        int bytes;
++        const unsigned char byte1 = data[0];
++
++        /* 00..7F */
++        if (byte1 <= 0x7F) {
++            bytes = 1;
++        /* C2..DF, 80..BF */
++        } else if (len >= 2 && byte1 >= 0xC2 && byte1 <= 0xDF &&
++                (signed char)data[1] <= (signed char)0xBF) {
++            bytes = 2;
++        } else if (len >= 3) {
++            const unsigned char byte2 = data[1];
++
++            /* Is byte2, byte3 between 0x80 ~ 0xBF */
++            const int byte2_ok = (signed char)byte2 <= (signed char)0xBF;
++            const int byte3_ok = (signed char)data[2] <= (signed char)0xBF;
++
++            if (byte2_ok && byte3_ok &&
++                     /* E0, A0..BF, 80..BF */
++                    ((byte1 == 0xE0 && byte2 >= 0xA0) ||
++                     /* E1..EC, 80..BF, 80..BF */
++                     (byte1 >= 0xE1 && byte1 <= 0xEC) ||
++                     /* ED, 80..9F, 80..BF */
++                     (byte1 == 0xED && byte2 <= 0x9F) ||
++                     /* EE..EF, 80..BF, 80..BF */
++                     (byte1 >= 0xEE && byte1 <= 0xEF))) {
++                bytes = 3;
++            } else if (len >= 4) {
++                /* Is byte4 between 0x80 ~ 0xBF */
++                const int byte4_ok = (signed char)data[3] <= (signed char)0xBF;
++
++                if (byte2_ok && byte3_ok && byte4_ok &&
++                         /* F0, 90..BF, 80..BF, 80..BF */
++                        ((byte1 == 0xF0 && byte2 >= 0x90) ||
++                         /* F1..F3, 80..BF, 80..BF, 80..BF */
++                         (byte1 >= 0xF1 && byte1 <= 0xF3) ||
++                         /* F4, 80..8F, 80..BF, 80..BF */
++                         (byte1 == 0xF4 && byte2 <= 0x8F))) {
++                    bytes = 4;
++                } else {
++                    return err_pos;
++                }
++            } else {
++                return err_pos;
++            }
++        } else {
++            return err_pos;
++        }
++
++        len -= bytes;
++        err_pos += bytes;
++        data += bytes;
++    }
++
++    return 0;
++}
+diff --git a/internal/utf8check/range2-neon_arm64.c b/internal/utf8check/range2-neon_arm64.c
+new file mode 100644
+index 0000000..3344945
+--- /dev/null
++++ b/internal/utf8check/range2-neon_arm64.c
+@@ -0,0 +1,159 @@
++//go:build arm64 && cgo
++
++/*
++ * Process 2x16 bytes in each iteration.
++ * Comments removed for brevity. See range-neon.c for details.
++ */
++#ifdef __aarch64__
++
++#include <stdio.h>
++#include <stdint.h>
++#include <arm_neon.h>
++
++int utf8_naive(const unsigned char *data, int len);
++
++static const uint8_t _first_len_tbl[] = {
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3,
++};
++
++static const uint8_t _first_range_tbl[] = {
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8,
++};
++
++static const uint8_t _range_min_tbl[] = {
++    0x00, 0x80, 0x80, 0x80, 0xA0, 0x80, 0x90, 0x80,
++    0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++};
++static const uint8_t _range_max_tbl[] = {
++    0x7F, 0xBF, 0xBF, 0xBF, 0xBF, 0x9F, 0xBF, 0x8F,
++    0xF4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++static const uint8_t _range_adjust_tbl[] = {
++    2, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0,
++};
++
++/* Return 0 on success, -1 on error */
++int utf8_range2(const unsigned char *data, int len)
++{
++    if (len >= 32) {
++        uint8x16_t prev_input = vdupq_n_u8(0);
++        uint8x16_t prev_first_len = vdupq_n_u8(0);
++
++        const uint8x16_t first_len_tbl = vld1q_u8(_first_len_tbl);
++        const uint8x16_t first_range_tbl = vld1q_u8(_first_range_tbl);
++        const uint8x16_t range_min_tbl = vld1q_u8(_range_min_tbl);
++        const uint8x16_t range_max_tbl = vld1q_u8(_range_max_tbl);
++        const uint8x16x2_t range_adjust_tbl = vld2q_u8(_range_adjust_tbl);
++
++        const uint8x16_t const_1 = vdupq_n_u8(1);
++        const uint8x16_t const_2 = vdupq_n_u8(2);
++        const uint8x16_t const_e0 = vdupq_n_u8(0xE0);
++
++        uint8x16_t error1 = vdupq_n_u8(0);
++        uint8x16_t error2 = vdupq_n_u8(0);
++        uint8x16_t error3 = vdupq_n_u8(0);
++        uint8x16_t error4 = vdupq_n_u8(0);
++
++        while (len >= 32) {
++            /******************* two blocks interleaved **********************/
++
++#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 8)
++            /* gcc doesn't support vldq1_u8_x2 until version 8 */
++            const uint8x16_t input_a = vld1q_u8(data);
++            const uint8x16_t input_b = vld1q_u8(data + 16);
++#else
++            /* Forces a double load on Clang */
++            const uint8x16x2_t input_pair = vld1q_u8_x2(data);
++            const uint8x16_t input_a = input_pair.val[0];
++            const uint8x16_t input_b = input_pair.val[1];
++#endif
++
++            const uint8x16_t high_nibbles_a = vshrq_n_u8(input_a, 4);
++            const uint8x16_t high_nibbles_b = vshrq_n_u8(input_b, 4);
++
++            const uint8x16_t first_len_a =
++                vqtbl1q_u8(first_len_tbl, high_nibbles_a);
++            const uint8x16_t first_len_b =
++                vqtbl1q_u8(first_len_tbl, high_nibbles_b);
++
++            uint8x16_t range_a = vqtbl1q_u8(first_range_tbl, high_nibbles_a);
++            uint8x16_t range_b = vqtbl1q_u8(first_range_tbl, high_nibbles_b);
++
++            range_a =
++                vorrq_u8(range_a, vextq_u8(prev_first_len, first_len_a, 15));
++            range_b =
++                vorrq_u8(range_b, vextq_u8(first_len_a, first_len_b, 15));
++
++            uint8x16_t tmp1_a, tmp2_a, tmp1_b, tmp2_b;
++            tmp1_a = vextq_u8(prev_first_len, first_len_a, 14);
++            tmp1_a = vqsubq_u8(tmp1_a, const_1);
++            range_a = vorrq_u8(range_a, tmp1_a);
++
++            tmp1_b = vextq_u8(first_len_a, first_len_b, 14);
++            tmp1_b = vqsubq_u8(tmp1_b, const_1);
++            range_b = vorrq_u8(range_b, tmp1_b);
++
++            tmp2_a = vextq_u8(prev_first_len, first_len_a, 13);
++            tmp2_a = vqsubq_u8(tmp2_a, const_2);
++            range_a = vorrq_u8(range_a, tmp2_a);
++
++            tmp2_b = vextq_u8(first_len_a, first_len_b, 13);
++            tmp2_b = vqsubq_u8(tmp2_b, const_2);
++            range_b = vorrq_u8(range_b, tmp2_b);
++
++            uint8x16_t shift1_a = vextq_u8(prev_input, input_a, 15);
++            uint8x16_t pos_a = vsubq_u8(shift1_a, const_e0);
++            range_a = vaddq_u8(range_a, vqtbl2q_u8(range_adjust_tbl, pos_a));
++
++            uint8x16_t shift1_b = vextq_u8(input_a, input_b, 15);
++            uint8x16_t pos_b = vsubq_u8(shift1_b, const_e0);
++            range_b = vaddq_u8(range_b, vqtbl2q_u8(range_adjust_tbl, pos_b));
++
++            uint8x16_t minv_a = vqtbl1q_u8(range_min_tbl, range_a);
++            uint8x16_t maxv_a = vqtbl1q_u8(range_max_tbl, range_a);
++
++            uint8x16_t minv_b = vqtbl1q_u8(range_min_tbl, range_b);
++            uint8x16_t maxv_b = vqtbl1q_u8(range_max_tbl, range_b);
++
++            error1 = vorrq_u8(error1, vcltq_u8(input_a, minv_a));
++            error2 = vorrq_u8(error2, vcgtq_u8(input_a, maxv_a));
++
++            error3 = vorrq_u8(error3, vcltq_u8(input_b, minv_b));
++            error4 = vorrq_u8(error4, vcgtq_u8(input_b, maxv_b));
++
++            /************************ next iteration *************************/
++            prev_input = input_b;
++            prev_first_len = first_len_b;
++
++            data += 32;
++            len -= 32;
++        }
++        error1 = vorrq_u8(error1, error2);
++        error1 = vorrq_u8(error1, error3);
++        error1 = vorrq_u8(error1, error4);
++
++        if (vmaxvq_u8(error1))
++            return -1;
++
++        uint32_t token4;
++        vst1q_lane_u32(&token4, vreinterpretq_u32_u8(prev_input), 3);
++
++        const int8_t *token = (const int8_t *)&token4;
++        int lookahead = 0;
++        if (token[3] > (int8_t)0xBF)
++            lookahead = 1;
++        else if (token[2] > (int8_t)0xBF)
++            lookahead = 2;
++        else if (token[1] > (int8_t)0xBF)
++            lookahead = 3;
++
++        data -= lookahead;
++        len += lookahead;
++    }
++
++    return utf8_naive(data, len);
++}
++
++#endif
+diff --git a/internal/utf8check/valid_arm64.go b/internal/utf8check/valid_arm64.go
+new file mode 100644
+index 0000000..b5faad4
+--- /dev/null
++++ b/internal/utf8check/valid_arm64.go
+@@ -0,0 +1,21 @@
++//go:build cgo && arm64
++
++// Package utf8check validates UTF-8 with the same repertoire as unicode/utf8.
++package utf8check
++
++/*
++int utf8_range2(const unsigned char *data, int len);
++*/
++import "C"
++import (
++	"unicode/utf8"
++	"unsafe"
++)
++
++// Valid uses protocolbuffers/utf8_range (1d1ea7e3fedf) for large buffers.
++func Valid(b []byte) bool {
++	if len(b) < 256 || len(b) > 1<<30 {
++		return utf8.Valid(b)
++	}
++	return C.utf8_range2((*C.uchar)(unsafe.Pointer(&b[0])), C.int(len(b))) == 0
++}
+diff --git a/internal/utf8check/valid_other.go b/internal/utf8check/valid_other.go
+new file mode 100644
+index 0000000..08da03f
+--- /dev/null
++++ b/internal/utf8check/valid_other.go
+@@ -0,0 +1,7 @@
++//go:build !cgo || !arm64
++
++package utf8check
++
++import "unicode/utf8"
++
++func Valid(b []byte) bool { return utf8.Valid(b) }
+diff --git a/internal/utf8check/valid_test.go b/internal/utf8check/valid_test.go
+new file mode 100644
+index 0000000..2d9854f
+--- /dev/null
++++ b/internal/utf8check/valid_test.go
+@@ -0,0 +1,29 @@
++package utf8check
++
++import (
++	"bytes"
++	"testing"
++	"unicode/utf8"
++)
++
++func TestValidMatchesStandard(t *testing.T) {
++	for _, s := range []string{"a", "鉄", "🩵", "\u0080", "\u07ff", "\u0800", "\ud7ff", "\ue000", "\U0010ffff"} {
++		raw := bytes.Repeat([]byte(s), 300)
++		for cut := 0; cut < 5; cut++ {
++			b := bytes.Clone(raw[:len(raw)-cut])
++			if Valid(b) != utf8.Valid(b) {
++				t.Fatal("truncated rune", s, cut)
++			}
++			for pos := 0; pos < 68; pos++ {
++				old := b[pos]
++				for c := 0; c < 256; c++ {
++					b[pos] = byte(c)
++					if Valid(b) != utf8.Valid(b) {
++						t.Fatalf("%q cut %d pos %d byte %x", s, cut, pos, c)
++					}
++				}
++				b[pos] = old
++			}
++		}
++	}
++}
+diff --git a/isupipe/agent_url_cache_test.go b/isupipe/agent_url_cache_test.go
+new file mode 100644
+index 0000000..8387544
+--- /dev/null
++++ b/isupipe/agent_url_cache_test.go
+@@ -0,0 +1,38 @@
++package isupipe
++
++import (
++	"net/http"
++	"net/url"
++	"testing"
++
++	"github.com/isucon/isucandar/agent"
++)
++
++func TestAgentNewRequestURLCache(t *testing.T) {
++	a, err := agent.NewAgent(agent.WithBaseURL("https://pipe.u.isucon.dev:443"), agent.WithDefaultTransport())
++	if err != nil {
++		t.Fatal(err)
++	}
++	bases := []string{"https://pipe.u.isucon.dev:443", "https://alice.u.isucon.dev:443/x/", "http://bob.u.isucon.dev"}
++	targets := []string{"/api/user/alice/icon", "/api/livestream/1/livecomment?limit=10", "../a/./b", "rel/path", "/a%20b?q=1#f", "//other.host/p", "https://abs.example/z", "%zz"}
++	for round := 0; round < 3; round++ {
++		for _, b := range bases {
++			base, _ := url.Parse(b)
++			a.BaseURL = base
++			for _, target := range targets {
++				req, err := a.NewRequest(http.MethodGet, target, nil)
++				ref, perr := url.Parse(target)
++				if perr != nil {
++					if err == nil {
++						t.Fatalf("%s %s: expected error", b, target)
++					}
++					continue
++				}
++				want := base.ResolveReference(ref).String()
++				if err != nil || req.URL.String() != want {
++					t.Fatalf("%s %s: got %v %v want %s", b, target, req, err, want)
++				}
++			}
++		}
++	}
++}
+diff --git a/isupipe/client_initialize.go b/isupipe/client_initialize.go
+index 10036e1..63bded0 100644
+--- a/isupipe/client_initialize.go
++++ b/isupipe/client_initialize.go
+@@ -2,7 +2,7 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
++
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -38,7 +38,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
+ 	}()
+ 
+ 	var initializeResp *InitializeResponse
+-	if json.NewDecoder(resp.Body).Decode(&initializeResp); err != nil {
++	if decodeResponse(resp.Body, &initializeResp); err != nil {
+ 		return nil, fmt.Errorf("initializeのJSONのdecodeに失敗しました %v", err)
+ 	}
+ 	if err := ValidateResponse(req, initializeResp); err != nil {
+diff --git a/isupipe/client_livecomment.go b/isupipe/client_livecomment.go
+index 39b488d..9d138a1 100644
+--- a/isupipe/client_livecomment.go
++++ b/isupipe/client_livecomment.go
+@@ -100,7 +100,7 @@ func (c *Client) GetLivecomments(ctx context.Context, livestreamID int64, stream
+ 
+ 	livecomments := []*Livecomment{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecomments); err != nil {
++		if err := decodeResponse(resp.Body, &livecomments); err != nil {
+ 			return livecomments, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -143,7 +143,7 @@ func (c *Client) GetLivecommentReports(ctx context.Context, livestreamID int64,
+ 
+ 	reports := []LivecommentReport{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reports); err != nil {
++		if err := decodeResponse(resp.Body, &reports); err != nil {
+ 			return reports, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -186,7 +186,7 @@ func (c *Client) GetNgwords(ctx context.Context, livestreamID int64, streamerNam
+ 
+ 	var ngwords []*NGWord
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&ngwords); err != nil {
++		if err := decodeResponse(resp.Body, &ngwords); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -238,7 +238,7 @@ func (c *Client) PostLivecomment(ctx context.Context, livestreamID int64, stream
+ 
+ 	var livecommentResponse *PostLivecommentResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentResponse); err != nil {
++		if err := decodeResponse(resp.Body, &livecommentResponse); err != nil {
+ 			return nil, 0, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -283,7 +283,7 @@ func (c *Client) ReportLivecomment(ctx context.Context, livestreamID int64, stre
+ 
+ 	var livecommentReport *LivecommentReport
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentReport); err != nil {
++		if err := decodeResponse(resp.Body, &livecommentReport); err != nil {
+ 			return bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -336,7 +336,7 @@ func (c *Client) Moderate(ctx context.Context, livestreamID int64, streamerName
+ 
+ 	var moderateResp *ModerateResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&moderateResp); err != nil {
++		if err := decodeResponse(resp.Body, &moderateResp); err != nil {
+ 			return bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_livestream.go b/isupipe/client_livestream.go
+index 842a045..0fd58e2 100644
+--- a/isupipe/client_livestream.go
++++ b/isupipe/client_livestream.go
+@@ -77,7 +77,7 @@ func (c *Client) GetLivestream(
+ 
+ 	var livestream *Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
++		if err := decodeResponse(resp.Body, &livestream); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -129,7 +129,7 @@ func (c *Client) SearchLivestreams(
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := decodeResponse(resp.Body, &livestreams); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -168,7 +168,7 @@ func (c *Client) GetMyLivestreams(ctx context.Context, opts ...ClientOption) ([]
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := decodeResponse(resp.Body, &livestreams); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -207,7 +207,7 @@ func (c *Client) GetUserLivestreams(ctx context.Context, username string, opts .
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := decodeResponse(resp.Body, &livestreams); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -254,7 +254,7 @@ func (c *Client) ReserveLivestream(ctx context.Context, streamerName string, r *
+ 
+ 	var livestream *Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
++		if err := decodeResponse(resp.Body, &livestream); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_payment.go b/isupipe/client_payment.go
+index 6681241..d590941 100644
+--- a/isupipe/client_payment.go
++++ b/isupipe/client_payment.go
+@@ -2,7 +2,7 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
++
+ 	"io"
+ 	"net/http"
+ )
+@@ -28,7 +28,7 @@ func (c *Client) GetPaymentResult(ctx context.Context) (*PaymentResult, error) {
+ 	}()
+ 
+ 	var paymentResp *PaymentResult
+-	if json.NewDecoder(resp.Body).Decode(&paymentResp); err != nil {
++	if decodeResponse(resp.Body, &paymentResp); err != nil {
+ 		return nil, err
+ 	}
+ 
+diff --git a/isupipe/client_reaction.go b/isupipe/client_reaction.go
+index fcd4960..444901c 100644
+--- a/isupipe/client_reaction.go
++++ b/isupipe/client_reaction.go
+@@ -60,7 +60,7 @@ func (c *Client) GetReactions(ctx context.Context, livestreamID int64, streamerN
+ 
+ 	reactions := []Reaction{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reactions); err != nil {
++		if err := decodeResponse(resp.Body, &reactions); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -108,7 +108,7 @@ func (c *Client) PostReaction(ctx context.Context, livestreamID int64, streamerN
+ 
+ 	reaction := &Reaction{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reaction); err != nil {
++		if err := decodeResponse(resp.Body, &reaction); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_stats.go b/isupipe/client_stats.go
+index 148d08a..e14c76a 100644
+--- a/isupipe/client_stats.go
++++ b/isupipe/client_stats.go
+@@ -2,7 +2,7 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
++
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -55,7 +55,7 @@ func (c *Client) GetUserStatistics(ctx context.Context, username string, opts ..
+ 
+ 	var stats *UserStatistics
+ 	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++		if decodeResponse(resp.Body, &stats); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -97,7 +97,7 @@ func (c *Client) GetLivestreamStatistics(ctx context.Context, livestreamID int64
+ 
+ 	var stats *LivestreamStatistics
+ 	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++		if decodeResponse(resp.Body, &stats); err != nil {
+ 			return nil, err
+ 		}
+ 
+diff --git a/isupipe/client_top.go b/isupipe/client_top.go
+index 62be51a..125991c 100644
+--- a/isupipe/client_top.go
++++ b/isupipe/client_top.go
+@@ -2,7 +2,7 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
++
+ 	"fmt"
+ 	"io"
+ 	"math/rand"
+@@ -50,7 +50,7 @@ func (c *Client) GetTagsWithUser(ctx context.Context, streamerName string, opts
+ 
+ 	var tags *TagsResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++		if err := decodeResponse(resp.Body, &tags); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -88,7 +88,7 @@ func (c *Client) GetTags(ctx context.Context, opts ...ClientOption) (*TagsRespon
+ 
+ 	var tags *TagsResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++		if err := decodeResponse(resp.Body, &tags); err != nil {
+ 			return nil, err
+ 		}
+ 
+diff --git a/isupipe/client_user.go b/isupipe/client_user.go
+index 54d1267..7fb78fc 100644
+--- a/isupipe/client_user.go
++++ b/isupipe/client_user.go
+@@ -76,7 +76,7 @@ func (c *Client) GetStreamerTheme(ctx context.Context, streamer *User, opts ...C
+ 
+ 	var theme *Theme
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&theme); err != nil {
++		if err := decodeResponse(resp.Body, &theme); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -119,7 +119,14 @@ func (c *Client) GetIcon(ctx context.Context, username string, opts ...ClientOpt
+ 			return nil, bencherror.NewInternalError(fmt.Errorf("If-None-Matchを指定していないのに304が返却されました"))
+ 		}
+ 	case defaultStatusCode:
+-		imageBytes, err = io.ReadAll(resp.Body)
++		if n := resp.ContentLength; n > 0 && n <= 4<<20 {
++			// Reserve space based on the header, then consume all bytes up to EOF.
++			buf := bytes.NewBuffer(make([]byte, 0, int(n)+bytes.MinRead))
++			_, err = buf.ReadFrom(resp.Body)
++			imageBytes = buf.Bytes()
++		} else {
++			imageBytes, err = io.ReadAll(resp.Body)
++		}
+ 		if err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+@@ -141,7 +148,7 @@ func (c *Client) PostIcon(ctx context.Context, r *PostIconRequest, opts ...Clien
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	payload, err := json.Marshal(r)
++	payload, err := marshalIcon(r)
+ 	if err != nil {
+ 		return nil, bencherror.NewInternalError(err)
+ 	}
+@@ -167,7 +174,7 @@ func (c *Client) PostIcon(ctx context.Context, r *PostIconRequest, opts ...Clien
+ 
+ 	var iconResp *PostIconResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&iconResp); err != nil {
++		if err := decodeResponse(resp.Body, &iconResp); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -206,7 +213,7 @@ func (c *Client) GetUser(ctx context.Context, username string, opts ...ClientOpt
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := decodeResponse(resp.Body, &user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -244,7 +251,7 @@ func (c *Client) GetMe(ctx context.Context, opts ...ClientOption) (*User, error)
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := decodeResponse(resp.Body, &user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -289,7 +296,7 @@ func (c *Client) Register(ctx context.Context, r *RegisterRequest, opts ...Clien
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := decodeResponse(resp.Body, &user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/decode.go b/isupipe/decode.go
+new file mode 100644
+index 0000000..bc95641
+--- /dev/null
++++ b/isupipe/decode.go
+@@ -0,0 +1,45 @@
++package isupipe
++
++import (
++	"encoding/json"
++	"io"
++	"sync"
++)
++
++type bufferedDecoder interface {
++	Decode(any) error
++	ResetWithBuffer(io.Reader)
++	SetValueDecoder(func([]byte, any) bool)
++}
++
++// prefiller reads the whole body into the decoder buffer up front; the final
++// read error is replayed afterwards, so decoding sees the same input sequence.
++type prefiller interface {
++	Prefill()
++}
++
++var responseDecoders sync.Pool
++
++// decodeResponse consumes one value, as Decoder.Decode does even if more
++// data follows. The standard toolchain can also run this code without reuse.
++func decodeResponse(body io.Reader, value any) error {
++	decoder, _ := responseDecoders.Get().(bufferedDecoder)
++	if decoder == nil {
++		original := json.NewDecoder(body)
++		var ok bool
++		decoder, ok = any(original).(bufferedDecoder)
++		if !ok {
++			return original.Decode(value)
++		}
++	} else {
++		decoder.ResetWithBuffer(body)
++	}
++	if p, ok := decoder.(prefiller); ok {
++		p.Prefill()
++	}
++	decoder.SetValueDecoder(decodeTypedList)
++	err := decoder.Decode(value)
++	decoder.ResetWithBuffer(nil)
++	responseDecoders.Put(decoder)
++	return err
++}
+diff --git a/isupipe/decode_bench_test.go b/isupipe/decode_bench_test.go
+new file mode 100644
+index 0000000..65c30fa
+--- /dev/null
++++ b/isupipe/decode_bench_test.go
+@@ -0,0 +1,53 @@
++package isupipe
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"testing"
++)
++
++// sampleCommentsJSON uses Go struct field order, which differs from the
++// server's livestream key order, so BenchmarkDecodeComments measures the
++// validated fallback (encoding/json unmarshal) path, not decodeTypedList.
++func sampleCommentsJSON() []byte {
++	s := []*Livecomment{}
++	for i := 0; i < 50; i++ {
++		c := sampleLivecomment(int64(i + 1))
++		c.Comment = fmt.Sprintf("こんにちは comment number %d です！", i)
++		c.User.Description = "普段からよく配信を見ています。よろしくお願いします。"
++		c.Livestream.Description = "今日は新しいゲームをプレイしていきます。コメントお待ちしています"
++		c.Livestream.Title = "初見プレイ配信"
++		c.Livestream.PlaylistUrl = "https://media.xiii.isucon.dev/api/4/playlist.m3u8"
++		c.Livestream.ThumbnailUrl = "https://media.xiii.isucon.dev/isucon12_final.webp"
++		c.User.IconHash = "d9f8294e9d895f81ce62e73dc7d5dff862a4fa40bd4e0fecf53f7526a8edcac0"
++		s = append(s, &c)
++	}
++	b, _ := json.Marshal(s)
++	return b
++}
++
++func BenchmarkDecodeComments(b *testing.B) {
++	data := sampleCommentsJSON()
++	b.SetBytes(int64(len(data)))
++	for i := 0; i < b.N; i++ {
++		var out []*Livecomment
++		if err := decodeResponse(bytes.NewReader(data), &out); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
++
++func BenchmarkValidateComments(b *testing.B) {
++	data := sampleCommentsJSON()
++	b.SetBytes(int64(len(data)))
++	dec := json.NewDecoder(nil)
++	var raw json.RawMessage
++	for i := 0; i < b.N; i++ {
++		dec.ResetWithBuffer(bytes.NewReader(data))
++		dec.Prefill()
++		if err := dec.Decode(&raw); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
+diff --git a/isupipe/decode_list.go b/isupipe/decode_list.go
+new file mode 100644
+index 0000000..c6c8182
+--- /dev/null
++++ b/isupipe/decode_list.go
+@@ -0,0 +1,285 @@
++package isupipe
++
++import (
++	"encoding/json"
++	"github.com/isucon/isucon13/bench/internal/utf8check"
++	"strconv"
++	"strings"
++)
++
++// listReader handles the compact form of common response arrays after
++// encoding/json has scanned the entire value. Unexpected representations go
++// through the standard decoder with the original destination and input.
++type listReader struct {
++	input   string
++	escaped map[string]string
++}
++
++func (r *listReader) take(c byte) bool {
++	if len(r.input) == 0 || r.input[0] != c {
++		return false
++	}
++	r.input = r.input[1:]
++	return true
++}
++
++func (r *listReader) text() (string, bool) {
++	quoted := r.input
++	if !r.take('"') {
++		return "", false
++	}
++	raw := r.input
++	end := strings.IndexByte(raw, '"')
++	for end >= 0 {
++		// An odd number of preceding backslashes escapes the quote.
++		first := end
++		for first > 0 && raw[first-1] == '\\' {
++			first--
++		}
++		if (end-first)%2 == 0 {
++			break
++		}
++		next := strings.IndexByte(raw[end+1:], '"')
++		if next < 0 {
++			return "", false
++		}
++		end += next + 1
++	}
++	if end < 0 {
++		return "", false
++	}
++	r.input = raw[end+1:]
++	field := raw[:end]
++	escape := strings.IndexByte(field, '\\')
++	if escape < 0 {
++		return field, true
++	}
++	// All strings refer to this document's immutable backing string. Remember
++	// the transformation of escaped literals while processing this document.
++	encoded := field
++	if value, ok := r.escaped[encoded]; ok {
++		return value, true
++	}
++	var out strings.Builder
++	out.Grow(len(field))
++	for escape >= 0 {
++		out.WriteString(field[:escape])
++		field = field[escape+1:]
++		if len(field) == 0 {
++			return "", false
++		}
++		switch field[0] {
++		case '"', '\\', '/':
++			out.WriteByte(field[0])
++		case 'b':
++			out.WriteByte('\b')
++		case 'f':
++			out.WriteByte('\f')
++		case 'n':
++			out.WriteByte('\n')
++		case 'r':
++			out.WriteByte('\r')
++		case 't':
++			out.WriteByte('\t')
++		case 'u':
++			if len(field) < 5 {
++				return "", false
++			}
++			cp, err := strconv.ParseUint(field[1:5], 16, 16)
++			if err != nil {
++				return "", false
++			}
++			if cp >= 0xd800 && cp <= 0xdfff {
++				// Let encoding/json handle paired and unpaired surrogate code units.
++				var value string
++				err := json.Unmarshal([]byte(quoted[:end+2]), &value)
++				return value, err == nil
++			}
++			out.WriteRune(rune(cp))
++			field = field[4:]
++		default:
++			return "", false
++		}
++		field = field[1:]
++		escape = strings.IndexByte(field, '\\')
++	}
++	out.WriteString(field)
++	value := out.String()
++	if len(r.escaped) < 64 {
++		if r.escaped == nil {
++			r.escaped = make(map[string]string)
++		}
++		r.escaped[encoded] = value
++	}
++	return value, true
++}
++
++func (r *listReader) integer() (int64, bool) {
++	n := 0
++	if len(r.input) > 0 && r.input[0] == '-' {
++		n++
++	}
++	for n < len(r.input) && r.input[n] >= '0' && r.input[n] <= '9' {
++		n++
++	}
++	v, err := strconv.ParseInt(r.input[:n], 10, 64)
++	if err != nil {
++		return 0, false
++	}
++	r.input = r.input[n:]
++	return v, true
++}
++
++func (r *listReader) boolean() (bool, bool) {
++	if strings.HasPrefix(r.input, "true") {
++		r.input = r.input[4:]
++		return true, true
++	}
++	if strings.HasPrefix(r.input, "false") {
++		r.input = r.input[5:]
++		return false, true
++	}
++	return false, false
++}
++
++func readArray[T any](r *listReader, estimate int, item func(*listReader) (T, bool)) ([]T, bool) {
++	if !r.take('[') {
++		return nil, false
++	}
++	if r.take(']') {
++		return []T{}, true
++	}
++	values := make([]T, 0, estimate)
++	for {
++		value, ok := item(r)
++		if !ok {
++			return nil, false
++		}
++		values = append(values, value)
++		if r.take(']') {
++			return values, true
++		}
++		if !r.take(',') {
++			return nil, false
++		}
++	}
++}
++
++func readList[T any](raw []byte, dst *[]T, item func(*listReader) (T, bool)) bool {
++	// Preserve array element reuse and merging semantics for nonempty targets.
++	if dst == nil || cap(*dst) != 0 || !utf8check.Valid(raw) {
++		return false
++	}
++	r := listReader{input: string(raw)}
++	v, ok := readArray(&r, min(256, 1+len(raw)/1024), item)
++	if !ok || len(r.input) != 0 {
++		return false
++	}
++	*dst = v
++	return true
++}
++
++func decodeTypedList(raw []byte, dst any) bool {
++	switch v := dst.(type) {
++	case *[]*Livestream:
++		return readList(raw, v, readStreamPointer)
++	case *[]Reaction:
++		return readList(raw, v, readReaction)
++	case *[]*Livecomment:
++		return readList(raw, v, readCommentPointer)
++	}
++	return false
++}
++
++func readStreamPointer(r *listReader) (*Livestream, bool) {
++	v, ok := readLivestream(r)
++	return &v, ok
++}
++func readCommentPointer(r *listReader) (*Livecomment, bool) {
++	v, ok := readLivecomment(r)
++	return &v, ok
++}
++
++func (r *listReader) prefix(s string) bool {
++	if !strings.HasPrefix(r.input, s) {
++		return false
++	}
++	r.input = r.input[len(s):]
++	return true
++}
++func readField[T any](r *listReader, key string, dst *T, parse func(*listReader) (T, bool)) bool {
++	if !r.prefix(key) {
++		return false
++	}
++	v, ok := parse(r)
++	if ok {
++		*dst = v
++	}
++	return ok
++}
++
++func readUser(r *listReader) (User, bool) {
++	var v User
++	ok := readField(r, `{"id":`, &v.ID, (*listReader).integer) &&
++		readField(r, `,"name":`, &v.Name, (*listReader).text) &&
++		readField(r, `,"display_name":`, &v.DisplayName, (*listReader).text) &&
++		readField(r, `,"description":`, &v.Description, (*listReader).text) &&
++		r.prefix(`,"theme":{`)
++	if !ok {
++		return User{}, false
++	}
++	// "id" is not a field of Theme. The normal decoder ignores unknown keys.
++	if r.prefix(`"id":`) {
++		if _, ok := r.integer(); !ok || !r.take(',') {
++			return User{}, false
++		}
++	}
++	ok = readField(r, `"dark_mode":`, &v.Theme.DarkMode, (*listReader).boolean) &&
++		readField(r, `},"icon_hash":`, &v.IconHash, (*listReader).text) && r.take('}')
++	return v, ok
++}
++func readTag(r *listReader) (Tag, bool) {
++	var v Tag
++	ok := readField(r, `{"id":`, &v.ID, (*listReader).integer) &&
++		readField(r, `,"name":`, &v.Name, (*listReader).text) && r.take('}')
++	return v, ok
++}
++func readTags(r *listReader) ([]Tag, bool) { return readArray(r, 6, readTag) }
++func readLivestream(r *listReader) (Livestream, bool) {
++	var v Livestream
++	ok := readField(r, `{"id":`, &v.ID, (*listReader).integer) &&
++		readField(r, `,"owner":`, &v.Owner, readUser) &&
++		readField(r, `,"title":`, &v.Title, (*listReader).text) &&
++		readField(r, `,"description":`, &v.Description, (*listReader).text) &&
++		readField(r, `,"playlist_url":`, &v.PlaylistUrl, (*listReader).text) &&
++		readField(r, `,"thumbnail_url":`, &v.ThumbnailUrl, (*listReader).text) &&
++		readField(r, `,"tags":`, &v.Tags, readTags) &&
++		readField(r, `,"start_at":`, &v.StartAt, (*listReader).integer) &&
++		readField(r, `,"end_at":`, &v.EndAt, (*listReader).integer) && r.take('}')
++	return v, ok
++}
++func readReaction(r *listReader) (Reaction, bool) {
++	var v Reaction
++	ok := readField(r, `{"id":`, &v.ID, (*listReader).integer) &&
++		readField(r, `,"emoji_name":`, &v.EmojiName, (*listReader).text) &&
++		readField(r, `,"user":`, &v.User, readUser) &&
++		readField(r, `,"livestream":`, &v.Livestream, readLivestream) &&
++		readField(r, `,"created_at":`, &v.CreatedAt, (*listReader).integer) && r.take('}')
++	return v, ok
++}
++
++func readInt(r *listReader) (int, bool) {
++	v, ok := r.integer()
++	return int(v), ok && int64(int(v)) == v
++}
++
++func readLivecomment(r *listReader) (Livecomment, bool) {
++	var v Livecomment
++	ok := readField(r, `{"id":`, &v.ID, (*listReader).integer) &&
++		readField(r, `,"user":`, &v.User, readUser) &&
++		readField(r, `,"livestream":`, &v.Livestream, readLivestream) &&
++		readField(r, `,"comment":`, &v.Comment, (*listReader).text) &&
++		readField(r, `,"tip":`, &v.Tip, readInt) &&
++		readField(r, `,"created_at":`, &v.CreatedAt, readInt) && r.take('}')
++	return v, ok
++}
+diff --git a/isupipe/decode_list_test.go b/isupipe/decode_list_test.go
+new file mode 100644
+index 0000000..207753f
+--- /dev/null
++++ b/isupipe/decode_list_test.go
+@@ -0,0 +1,70 @@
++package isupipe
++
++import (
++	"encoding/json"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func TestTypedResponseMatchesDecoder(t *testing.T) {
++	const user = `{"id":12,"name":"𐀀","display_name":"user","description":"line\n\/\ud834\udd1e","theme":{"id":8,"dark_mode":true},"icon_hash":"abc"}`
++	const stream = `{"id":5,"owner":` + user + `,"title":"a","description":"b","playlist_url":"c","thumbnail_url":"d","tags":[{"id":1,"name":"tag"}],"start_at":-7,"end_at":9}`
++	const reaction = `{"id":3,"emoji_name":"笑","user":` + user + `,"livestream":` + stream + `,"created_at":1}`
++	const comment = `{"id":4,"user":` + user + `,"livestream":` + stream + `,"comment":"a","tip":9223372036854775807,"created_at":1}`
++	for _, test := range []struct {
++		item string
++		dst  func() any
++	}{
++		{stream, func() any { return new([]*Livestream) }},
++		{reaction, func() any { return new([]Reaction) }},
++		{comment, func() any { return new([]*Livecomment) }},
++	} {
++		canonical := "[" + test.item + "," + test.item + "]"
++		if !decodeTypedList([]byte(canonical), test.dst()) {
++			t.Fatal("canonical response fell back")
++		}
++		for _, body := range []string{
++			canonical, canonical + " trailing", " " + canonical + "\n[", "[]", "null", "[null]",
++			strings.Replace(canonical, `"id":`, `"ID":`, 1),
++			strings.ReplaceAll(canonical, `"id":12`, `"id":-9223372036854775808`),
++			strings.ReplaceAll(canonical, `"id":12`, `"id":-9223372036854775809`),
++			strings.ReplaceAll(canonical, `"id":12`, `"id":999999999999999999`),
++			strings.ReplaceAll(canonical, `"id":12`, `"id":123456789011234567890123456789`),
++			strings.ReplaceAll(canonical, `"id":12`, `"id":1e2`),
++			strings.Replace(canonical, `"id":`, `"extra":1,"id":`, 1),
++			strings.Replace(canonical, `"id":`, `"id":17,"id":`, 1),
++			strings.Replace(canonical, `"id":`, `"id":9223372036854775808,"x":`, 1),
++			strings.Replace(canonical, `"line\n\/\ud834\udd1e"`, "\"\xff\"", 1),
++			strings.Replace(canonical, `"abc"`, `"\ud800"`, 1),
++			canonical[:len(canonical)-2], "[{]", "[01]", "[{}]", "[1e400]",
++		} {
++			want, got := test.dst(), test.dst()
++			a := json.NewDecoder(strings.NewReader(body)).Decode(want)
++			b := decodeResponse(strings.NewReader(body), got)
++			if !reflect.DeepEqual(a, b) || !reflect.DeepEqual(want, got) {
++				t.Fatalf("body %q: standard %#v %v, optimized %#v %v", body, want, a, got, b)
++			}
++		}
++	}
++}
++
++func TestListDecoderReusesExistingElements(t *testing.T) {
++	for _, body := range []string{`[{"id":7}]`, `[null]`, `[]`, `null`, `[{"id":"invalid"}]`} {
++		initial := func() (*Livestream, []*Livestream) {
++			stream := &Livestream{Title: "retained"}
++			return stream, []*Livestream{stream}
++		}
++		wantOriginal, want := initial()
++		gotOriginal, got := initial()
++		wantErr := json.NewDecoder(strings.NewReader(body)).Decode(&want)
++		gotErr := decodeResponse(strings.NewReader(body), &got)
++		if !reflect.DeepEqual(wantErr, gotErr) || !reflect.DeepEqual(want, got) ||
++			!reflect.DeepEqual(wantOriginal, gotOriginal) {
++			t.Fatalf("decoding into existing slice differs for %s", body)
++		}
++		if len(want) > 0 && (want[0] == wantOriginal) != (got[0] == gotOriginal) {
++			t.Fatalf("element pointer reuse differs for %s", body)
++		}
++	}
++}
+diff --git a/isupipe/decode_prefill_test.go b/isupipe/decode_prefill_test.go
+new file mode 100644
+index 0000000..2476ce7
+--- /dev/null
++++ b/isupipe/decode_prefill_test.go
+@@ -0,0 +1,82 @@
++package isupipe
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math/rand"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++type failAfter struct {
++	data  []byte
++	chunk int
++	err   error
++}
++
++func (r *failAfter) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, r.err
++	}
++	n := r.chunk
++	if n > len(r.data) {
++		n = len(r.data)
++	}
++	n = copy(p[:n], r.data)
++	r.data = r.data[n:]
++	return n, nil
++}
++
++func decodeBoth(t *testing.T, input string, chunk int, readErr error) {
++	t.Helper()
++	var a, b any
++	errA := decodeResponse(&failAfter{data: []byte(input), chunk: chunk, err: readErr}, &a)
++	dec := json.NewDecoder(&failAfter{data: []byte(input), chunk: chunk, err: readErr})
++	errB := dec.Decode(&b)
++	if fmt.Sprint(errA) != fmt.Sprint(errB) || !reflect.DeepEqual(a, b) {
++		t.Fatalf("input %q chunk %d: prefill (%v, %#v) original (%v, %#v)", input, chunk, errA, a, errB, b)
++	}
++	var sa, sb []Livestream
++	errA = decodeResponse(&failAfter{data: []byte(input), chunk: chunk, err: readErr}, &sa)
++	errB = json.NewDecoder(&failAfter{data: []byte(input), chunk: chunk, err: readErr}).Decode(&sb)
++	if fmt.Sprint(errA) != fmt.Sprint(errB) || !reflect.DeepEqual(sa, sb) {
++		t.Fatalf("typed input %q chunk %d: prefill (%v, %#v) original (%v, %#v)", input, chunk, errA, sa, errB, sb)
++	}
++}
++
++func TestPrefillMatchesScanner(t *testing.T) {
++	seeds := []string{
++		`{}`, `[]`, ` {"a":1} `, "\t[1,2,3]\n", `{"a":[1,-0,0.5,1e10,-2E-3,true,false,null,"xé\n"]}`,
++		`[{"id":1,"title":"t","owner":{"id":2,"name":"n"},"tags":[{"id":3,"name":"x"}]}]`,
++		`{"a":01}`, `{"a":-}`, `{"a":1.}`, `{"a":1e}`, `{"a":"\x"}`, `{"a":"\u12g4"}`, "{\"a\":\"\x01\"}",
++		`{"a" 1}`, `{"a":1,}`, `[1,]`, `[1 2]`, `{a:1}`, `[tru]`, `[nul]`, `[fals]`, `{"a":1}}`, `[1]x`, `1`, `"s"`, `  `, ``,
++		`{"a":{"b":{"c":[[[]]]}}}`, `["\ud800", "é", "\xff"]`, `{"a":1}{"b":2}`, `[1e+5,1E-0,-0.0e0]`, `[+1]`, `[.5]`, `[1.5e]`, `[-]`,
++		`[{"id":1,"title":"t","owner":{"id":2,"name":"n","theme":{"id":1,"dark_mode":true}},"tags":[],"start_at":1,"end_at":2}]`,
++	}
++	errs := []error{io.EOF, io.ErrUnexpectedEOF, errors.New("boom")}
++	for _, s := range seeds {
++		for _, chunk := range []int{1, 3, 7, 512, 1 << 20} {
++			for _, e := range errs {
++				decodeBoth(t, s, chunk, e)
++				for cut := 0; cut < len(s); cut++ {
++					decodeBoth(t, s[:cut], chunk, e)
++				}
++			}
++		}
++	}
++	rng := rand.New(rand.NewSource(1))
++	alphabet := []byte("{}[]:,\"\\ 0123456789.-+eEtrufalsn\t\nxu\x01é")
++	for n := 0; n < 200000; n++ {
++		var sb strings.Builder
++		base := seeds[rng.Intn(len(seeds))]
++		sb.WriteString(base)
++		b := []byte(sb.String())
++		for k := rng.Intn(4); k > 0 && len(b) > 0; k-- {
++			b[rng.Intn(len(b))] = alphabet[rng.Intn(len(alphabet))]
++		}
++		decodeBoth(t, string(b), 1+rng.Intn(16), errs[rng.Intn(len(errs))])
++	}
++}
+diff --git a/isupipe/icon_payload.go b/isupipe/icon_payload.go
+new file mode 100644
+index 0000000..44bc10d
+--- /dev/null
++++ b/isupipe/icon_payload.go
+@@ -0,0 +1,47 @@
++package isupipe
++
++import (
++	"bytes"
++	"encoding/json"
++	"sync"
++)
++
++type encodedIcon struct {
++	image   []byte
++	payload []byte
++}
++
++var iconPayloads struct {
++	sync.RWMutex
++	byAddress map[*byte]encodedIcon
++	bytes     int
++}
++
++// Repeated uploads of the same image send identical JSON bytes. The retained
++// input copy guards against callers modifying their image between uploads.
++func marshalIcon(r *PostIconRequest) ([]byte, error) {
++	if r == nil || len(r.Image) == 0 || len(r.Image) > 256<<10 {
++		return json.Marshal(r)
++	}
++	address := &r.Image[0]
++	iconPayloads.RLock()
++	old, ok := iconPayloads.byAddress[address]
++	iconPayloads.RUnlock()
++	if ok && bytes.Equal(old.image, r.Image) {
++		return old.payload, nil
++	}
++	payload, err := json.Marshal(r)
++	if err != nil {
++		return nil, err
++	}
++	iconPayloads.Lock()
++	if iconPayloads.byAddress == nil || len(iconPayloads.byAddress) >= 256 || iconPayloads.bytes+len(r.Image)+len(payload) > 48<<20 {
++		iconPayloads.byAddress = make(map[*byte]encodedIcon)
++		iconPayloads.bytes = 0
++	}
++	previous := iconPayloads.byAddress[address]
++	iconPayloads.bytes += len(r.Image) + len(payload) - len(previous.image) - len(previous.payload)
++	iconPayloads.byAddress[address] = encodedIcon{image: bytes.Clone(r.Image), payload: payload}
++	iconPayloads.Unlock()
++	return payload, nil
++}
+diff --git a/isupipe/validate_fast.go b/isupipe/validate_fast.go
+new file mode 100644
+index 0000000..3623ad0
+--- /dev/null
++++ b/isupipe/validate_fast.go
+@@ -0,0 +1,75 @@
++package isupipe
++
++// fastValidSlice reports true only when every `required` rule that
++// validate.Var(slice, "dive,required") applies is certainly satisfied. It is
++// at least as strict as the validator; any other result (unknown type, empty
++// slice, a zero value anywhere) defers to the validator so that rejections and
++// their error fields are produced by exactly the same code as before.
++func fastValidSlice(slice interface{}) bool {
++	switch s := slice.(type) {
++	case []*Livecomment:
++		if len(s) == 0 {
++			return false
++		}
++		for _, v := range s {
++			if v == nil || !validLivecomment(v) {
++				return false
++			}
++		}
++		return true
++	case []Reaction:
++		if len(s) == 0 {
++			return false
++		}
++		for i := range s {
++			v := &s[i]
++			if v.ID == 0 || v.EmojiName == "" || v.CreatedAt == 0 || !validUser(&v.User) || !validLivestream(&v.Livestream) {
++				return false
++			}
++		}
++		return true
++	case []*Livestream:
++		if len(s) == 0 {
++			return false
++		}
++		for _, v := range s {
++			if v == nil || !validLivestream(v) {
++				return false
++			}
++		}
++		return true
++	case []LivecommentReport:
++		if len(s) == 0 {
++			return false
++		}
++		for i := range s {
++			v := &s[i]
++			if v.ID == 0 || v.CreatedAt == 0 || !validUser(&v.Reporter) || !validLivecomment(&v.Livecomment) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
++
++func validUser(u *User) bool {
++	return u.ID != 0 && u.Name != "" && u.DisplayName != "" && u.Description != "" && u.IconHash != ""
++}
++
++func validLivestream(l *Livestream) bool {
++	if l.ID == 0 || l.Title == "" || l.Description == "" || l.PlaylistUrl == "" || l.ThumbnailUrl == "" ||
++		l.StartAt == 0 || l.EndAt == 0 || l.Tags == nil || !validUser(&l.Owner) {
++		return false
++	}
++	for i := range l.Tags {
++		if l.Tags[i].ID == 0 || l.Tags[i].Name == "" {
++			return false
++		}
++	}
++	return true
++}
++
++func validLivecomment(c *Livecomment) bool {
++	return c.ID != 0 && c.Comment != "" && c.CreatedAt != 0 && validUser(&c.User) && validLivestream(&c.Livestream)
++}
+diff --git a/isupipe/validate_fast_test.go b/isupipe/validate_fast_test.go
+new file mode 100644
+index 0000000..81a8ea4
+--- /dev/null
++++ b/isupipe/validate_fast_test.go
+@@ -0,0 +1,110 @@
++package isupipe
++
++import (
++	"math/rand"
++	"reflect"
++	"testing"
++)
++
++// zeroRandomLeaf zeroes one random settable leaf (or slice/pointer) in v.
++func zeroRandomLeaf(rng *rand.Rand, v reflect.Value) {
++	for {
++		switch v.Kind() {
++		case reflect.Ptr:
++			if v.IsNil() || rng.Intn(8) == 0 {
++				v.Set(reflect.Zero(v.Type()))
++				return
++			}
++			v = v.Elem()
++		case reflect.Slice:
++			if v.Len() == 0 || rng.Intn(6) == 0 {
++				if rng.Intn(2) == 0 {
++					v.Set(reflect.Zero(v.Type()))
++				} else {
++					v.Set(reflect.MakeSlice(v.Type(), 0, 0))
++				}
++				return
++			}
++			v = v.Index(rng.Intn(v.Len()))
++		case reflect.Struct:
++			if rng.Intn(10) == 0 {
++				v.Set(reflect.Zero(v.Type()))
++				return
++			}
++			v = v.Field(rng.Intn(v.NumField()))
++		default:
++			v.Set(reflect.Zero(v.Type()))
++			return
++		}
++	}
++}
++
++func sampleUser(i int64) User {
++	return User{ID: i, Name: "n", DisplayName: "d", Description: "x", Theme: Theme{DarkMode: i%2 == 0}, IconHash: "h"}
++}
++
++func sampleLivestream(i int64) Livestream {
++	return Livestream{ID: i, Owner: sampleUser(i), Tags: []Tag{{ID: 1, Name: "t"}, {ID: 2, Name: "u"}}, Title: "t", Description: "d", PlaylistUrl: "p", ThumbnailUrl: "t", StartAt: 1, EndAt: 2}
++}
++
++func sampleLivecomment(i int64) Livecomment {
++	return Livecomment{ID: i, User: sampleUser(i), Livestream: sampleLivestream(i), Comment: "c", Tip: int(i % 2), CreatedAt: 5}
++}
++
++func TestFastValidSliceNeverLooser(t *testing.T) {
++	rng := rand.New(rand.NewSource(2))
++	makers := []func() interface{}{
++		func() interface{} {
++			s := []*Livecomment{}
++			for i := 0; i < 1+rng.Intn(3); i++ {
++				c := sampleLivecomment(int64(i + 1))
++				s = append(s, &c)
++			}
++			return &s
++		},
++		func() interface{} {
++			s := []Reaction{}
++			for i := 0; i < 1+rng.Intn(3); i++ {
++				s = append(s, Reaction{ID: int64(i + 1), EmojiName: "e", User: sampleUser(1), Livestream: sampleLivestream(1), CreatedAt: 3})
++			}
++			return &s
++		},
++		func() interface{} {
++			s := []*Livestream{}
++			for i := 0; i < 1+rng.Intn(3); i++ {
++				l := sampleLivestream(int64(i + 1))
++				if rng.Intn(4) == 0 {
++					l.Tags = []Tag{}
++				}
++				s = append(s, &l)
++			}
++			return &s
++		},
++		func() interface{} {
++			s := []LivecommentReport{}
++			for i := 0; i < 1+rng.Intn(3); i++ {
++				s = append(s, LivecommentReport{ID: int64(i + 1), Reporter: sampleUser(2), Livecomment: sampleLivecomment(3), CreatedAt: 9})
++			}
++			return &s
++		},
++	}
++	fastCount := 0
++	for n := 0; n < 100000; n++ {
++		p := makers[rng.Intn(len(makers))]()
++		v := reflect.ValueOf(p).Elem()
++		for k := rng.Intn(3); k > 0; k-- {
++			zeroRandomLeaf(rng, v)
++		}
++		slice := v.Interface()
++		if fastValidSlice(slice) {
++			fastCount++
++			if err := validate.Var(slice, "dive,required"); err != nil {
++				t.Fatalf("fast path accepted %#v but validator rejected: %v", slice, err)
++			}
++		}
++	}
++	if fastCount == 0 {
++		t.Fatal("fast path never taken")
++	}
++	t.Logf("fast path taken %d times", fastCount)
++}
+diff --git a/isupipe/validate_response.go b/isupipe/validate_response.go
+index fc96b49..e693da2 100644
+--- a/isupipe/validate_response.go
++++ b/isupipe/validate_response.go
+@@ -34,6 +34,9 @@ func ValidateResponse(req *http.Request, response interface{}) error {
+ }
+ 
+ func ValidateSlice(req *http.Request, slice interface{}) error {
++	if fastValidSlice(slice) {
++		return nil
++	}
+ 	lgr := zap.S()
+ 	if err := validate.Var(slice, "dive,required"); err != nil {
+ 		if _, ok := err.(*validator.InvalidValidationError); ok {
+diff --git a/toolchain/agent.patch b/toolchain/agent.patch
+new file mode 100644
+index 0000000..5564a5e
+--- /dev/null
++++ b/toolchain/agent.patch
+@@ -0,0 +1,83 @@
++--- agent.go
+++++ agent.go
++@@ -9,6 +9,7 @@
++ 	"net/http"
++ 	"net/http/cookiejar"
++ 	"net/url"
+++	"sync"
++ 	"strings"
++ 	"time"
++ )
++@@ -145,28 +146,61 @@
++ 	return res, nil
++ }
++ 
+++type resolvedKey struct {
+++	base   url.URL
+++	target string
+++}
+++
+++var resolvedURLs struct {
+++	sync.RWMutex
+++	m map[resolvedKey]string
+++}
+++
++ func (a *Agent) NewRequest(method string, target string, body io.Reader) (*http.Request, error) {
++-	reqURL, err := url.Parse(target)
++-	if err != nil {
++-		return nil, err
+++	var key resolvedKey
+++	cached := false
+++	resolved := ""
+++	if a.BaseURL != nil {
+++		key = resolvedKey{base: *a.BaseURL, target: target}
+++		resolvedURLs.RLock()
+++		resolved, cached = resolvedURLs.m[key]
+++		resolvedURLs.RUnlock()
++ 	}
+++	if !cached {
+++		reqURL, err := url.Parse(target)
+++		if err != nil {
+++			return nil, err
+++		}
++ 
++-	if a.BaseURL != nil {
++-		reqURL = a.BaseURL.ResolveReference(reqURL)
+++		if a.BaseURL != nil {
+++			reqURL = a.BaseURL.ResolveReference(reqURL)
+++		}
+++		resolved = reqURL.String()
+++		if a.BaseURL != nil {
+++			// url.Parse, ResolveReference and String are pure functions of
+++			// the base URL value and the target.
+++			resolvedURLs.Lock()
+++			if resolvedURLs.m == nil || len(resolvedURLs.m) >= 1<<16 {
+++				resolvedURLs.m = make(map[resolvedKey]string)
+++			}
+++			resolvedURLs.m[key] = resolved
+++			resolvedURLs.Unlock()
+++		}
++ 	}
++ 
++-	req, err := http.NewRequest(method, reqURL.String(), body)
+++	req, err := http.NewRequest(method, resolved, body)
++ 	if err != nil {
++ 		return nil, err
++ 	}
++ 
++-	req.Header.Set("User-Agent", a.Name)
++-	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
++-	req.Header.Set("Connection", "keep-alive")
+++	// Each header has its own mutable element and a capacity of one.
+++	values := [4]string{a.Name, "gzip, deflate, br", "keep-alive", a.DefaultAccept}
+++	req.Header["User-Agent"] = values[0:1:1]
+++	req.Header["Accept-Encoding"] = values[1:2:2]
+++	req.Header["Connection"] = values[2:3:3]
++ 	if req.Header.Get("Accept") == "" {
++-		req.Header.Set("Accept", a.DefaultAccept)
+++		req.Header["Accept"] = values[3:4:4]
++ 	}
++-
++ 	return req, nil
++ }
++ 
+diff --git a/toolchain/decode.patch b/toolchain/decode.patch
+new file mode 100644
+index 0000000..2bcac89
+--- /dev/null
++++ b/toolchain/decode.patch
+@@ -0,0 +1,19 @@
++--- decode.go
+++++ decode.go
++@@ -318,6 +318,7 @@
++ Switch:
++ 	switch data[i-1] {
++ 	case '"': // string
+++		i += plainStringPrefix(data[i:], false)
++ 		for ; i < len(data); i++ {
++ 			switch data[i] {
++ 			case '\\':
++@@ -1185,7 +1186,7 @@
++ 	// Check for unusual characters. If there are none,
++ 	// then no unquoting is needed, so return a slice of the
++ 	// original bytes.
++-	r := 0
+++	r := plainStringPrefix(s, true)
++ 	for r < len(s) {
++ 		c := s[r]
++ 		if c == '\\' || c == '"' || c < ' ' {
+diff --git a/toolchain/go-with-overlays b/toolchain/go-with-overlays
+new file mode 100755
+index 0000000..76d514c
+--- /dev/null
++++ b/toolchain/go-with-overlays
+@@ -0,0 +1,62 @@
++#!/usr/bin/env bash
++set -euo pipefail
++patch_dir=$(cd "$(dirname "$0")" && pwd)
++go_bin=${BENCH_GO:-/tmp/golang/bin/go}
++original=$("$go_bin" env GOROOT)
++arch=$("$go_bin" env GOARCH)
++# The Go 1.21 vet tool opens assembly files directly. Stage patched sources
++# in a private GOROOT shared by build, test and vet. The original toolchain remains available for comparison.
++key=$({ "$go_bin" version; echo "$original $arch"; sha256sum "$patch_dir"/*; } | sha256sum | cut -d' ' -f1)
++root=${TMPDIR:-/tmp}/bench-go-$key
++stage=$(mktemp -d "${TMPDIR:-/tmp}/bench-stage.XXXXXXXX")
++trap 'rm -rf "$stage"' EXIT
++if [[ ! -d $root ]]; then
++ mkdir "$stage/go"
++ cp -a --reflink=auto "$original/." "$stage/go/"
++ for spec in crypto/ecdh/x25519 crypto/rsa/rsa encoding/json/stream encoding/json/scanner encoding/json/decode; do
++   name=${spec##*/}
++   dest=$stage/go/src/$spec.go
++   rm "$dest"
++   patch -s -o "$dest" "$original/src/$spec.go" "$patch_dir/$name.patch"
++ done
++ if [[ $arch == arm64 ]]; then
++   patch -s "$stage/go/src/encoding/json/scanner.go" "$patch_dir/scanner_arm64.patch"
++   cp "$patch_dir/string_arm64.s.in" "$stage/go/src/encoding/json/string_arm64.s"
++ fi
++ mv -T "$stage/go" "$root" 2>/dev/null || [[ -d $root ]]
++fi
++# Static distribution library, so the benchmark VM keeps its original
++# installed package set.
++multiarch=$(gcc -print-multiarch)
++sodium_lib=/usr/lib/$multiarch
++if [[ ! -f $sodium_lib/libsodium.a ]]; then
++ cache_dir=${TMPDIR:-/tmp}/bench-libsodium-dev
++ sodium_lib=$cache_dir/usr/lib/$multiarch
++ if [[ ! -f $sodium_lib/libsodium.a ]]; then
++   (cd "$stage" && apt-get download libsodium-dev >&2)
++   dpkg-deb -x "$stage"/libsodium-dev_*.deb "$stage/sodium"
++   mv -T "$stage/sodium" "$cache_dir" 2>/dev/null || [[ -f $sodium_lib/libsodium.a ]]
++ fi
++fi
++export CGO_LDFLAGS="-L$sodium_lib ${CGO_LDFLAGS:-}" GOROOT=$root
++case $1 in
++ build|test|vet)
++  subcommand=$1; shift
++  "$go_bin" mod download github.com/go-playground/validator/v10 github.com/isucon/isucandar
++  validator_dir=$("$go_bin" list -m -f '{{.Dir}}' github.com/go-playground/validator/v10)
++  agent_dir=$("$go_bin" list -m -f '{{.Dir}}' github.com/isucon/isucandar)/agent
++  install -m 0644 "$validator_dir/validator.go" "$stage/validator.go"
++  install -m 0644 "$agent_dir/agent.go" "$stage/agent.go"
++  patch -s "$stage/validator.go" "$patch_dir/validator.patch"
++  patch -s "$stage/agent.go" "$patch_dir/agent.patch"
++  python3 - "$stage" "$validator_dir/validator.go" "$agent_dir/agent.go" <<'PYCODE'
++import json, pathlib, sys
++stage = pathlib.Path(sys.argv[1])
++(stage / 'modules.json').write_text(json.dumps({'Replace': {
++    path: str(stage / pathlib.Path(path).name) for path in sys.argv[2:]
++}}))
++PYCODE
++  "$go_bin" "$subcommand" -overlay="$stage/modules.json" "$@"
++  ;;
++ *) "$go_bin" "$@" ;;
++esac
+diff --git a/toolchain/rsa.patch b/toolchain/rsa.patch
+new file mode 100644
+index 0000000..2cbfcf6
+--- /dev/null
++++ b/toolchain/rsa.patch
+@@ -0,0 +1,112 @@
++--- rsa.go
+++++ rsa.go
++@@ -25,7 +25,33 @@
++ // all depend on the selected key size.
++ package rsa
++ 
+++/*
+++#cgo LDFLAGS: -l:libcrypto.a -ldl -lpthread
+++#include <openssl/bn.h>
+++
+++// out = m^e mod n for big-endian len-byte m and n. Returns 1 on success.
+++static int rsa_public_op(unsigned char *out, const unsigned char *m, const unsigned char *n, int len, unsigned long e) {
+++	int ok = 0;
+++	BN_CTX *ctx = BN_CTX_new();
+++	BIGNUM *bm = BN_bin2bn(m, len, NULL);
+++	BIGNUM *bn = BN_bin2bn(n, len, NULL);
+++	BIGNUM *be = BN_new();
+++	BIGNUM *r = BN_new();
+++	if (ctx && bm && bn && be && r && BN_set_word(be, e) && BN_mod_exp(r, bm, be, bn, ctx) && BN_bn2binpad(r, out, len) == len) {
+++		ok = 1;
+++	}
+++	BN_free(r);
+++	BN_free(be);
+++	BN_free(bn);
+++	BN_free(bm);
+++	BN_CTX_free(ctx);
+++	return ok;
+++}
+++*/
+++import "C"
+++
++ import (
+++	"unsafe"
++ 	"crypto"
++ 	"crypto/internal/bigmod"
++ 	"crypto/internal/boring"
++@@ -38,6 +64,7 @@
++ 	"io"
++ 	"math"
++ 	"math/big"
+++	"sync"
++ )
++ 
++ var bigOne = big.NewInt(1)
++@@ -475,14 +502,45 @@
++ // be returned if the size of the salt is too large.
++ var ErrMessageTooLong = errors.New("crypto/rsa: message too long for RSA key size")
++ 
+++// Keep recently used public moduli and their immutable Montgomery constants.
+++// Compare the entire modulus value so re-parsed keys and mutable PublicKey
+++// values both select the correct constants. The signature operation still
+++// consumes the actual exponent and signature on every call.
+++var publicModuli struct {
+++	sync.RWMutex
+++	entries [8]struct {
+++		key     *big.Int
+++		modulus *bigmod.Modulus
+++	}
+++	next int
+++}
+++
+++func publicModulus(key *big.Int) (*bigmod.Modulus, error) {
+++	publicModuli.RLock()
+++	for _, entry := range publicModuli.entries {
+++		if entry.key != nil && key.Cmp(entry.key) == 0 {
+++			publicModuli.RUnlock()
+++			return entry.modulus, nil
+++		}
+++	}
+++	publicModuli.RUnlock()
+++	modulus, err := bigmod.NewModulusFromBig(key)
+++	if err != nil {
+++		return nil, err
+++	}
+++	publicModuli.Lock()
+++	entry := &publicModuli.entries[publicModuli.next]
+++	entry.key = new(big.Int).Set(key)
+++	entry.modulus = modulus
+++	publicModuli.next = (publicModuli.next + 1) % len(publicModuli.entries)
+++	publicModuli.Unlock()
+++	return modulus, nil
+++}
+++
++ func encrypt(pub *PublicKey, plaintext []byte) ([]byte, error) {
++ 	boring.Unreachable()
++ 
++-	// Most of the CPU time for encryption and verification is spent in this
++-	// NewModulusFromBig call, because PublicKey doesn't have a Precomputed
++-	// field. If performance becomes an issue, consider placing a private
++-	// sync.Once on PublicKey to compute this.
++-	N, err := bigmod.NewModulusFromBig(pub.N)
+++	N, err := publicModulus(pub.N)
++ 	if err != nil {
++ 		return nil, err
++ 	}
++@@ -492,6 +550,16 @@
++ 	}
++ 	e := uint(pub.E)
++ 
+++	// The public operation m^e mod N has a unique result; compute it with
+++	// OpenSSL when possible and keep the original path as the fallback.
+++	if k := N.Size(); k > 0 && pub.N.Sign() > 0 && pub.N.Bit(0) == 1 {
+++		mb := m.Bytes(N)
+++		nb := pub.N.FillBytes(make([]byte, k))
+++		out := make([]byte, k)
+++		if C.rsa_public_op((*C.uchar)(unsafe.Pointer(&out[0])), (*C.uchar)(unsafe.Pointer(&mb[0])), (*C.uchar)(unsafe.Pointer(&nb[0])), C.int(k), C.ulong(e)) == 1 {
+++			return out, nil
+++		}
+++	}
++ 	return bigmod.NewNat().ExpShort(m, e, N).Bytes(N), nil
++ }
++ 
+diff --git a/toolchain/scanner.patch b/toolchain/scanner.patch
+new file mode 100644
+index 0000000..244e786
+--- /dev/null
++++ b/toolchain/scanner.patch
+@@ -0,0 +1,71 @@
++--- scanner.go
+++++ scanner.go
++@@ -14,6 +14,7 @@
++ // before diving into the scanner itself.
++ 
++ import (
+++	"encoding/binary"
++ 	"strconv"
++ 	"sync"
++ )
++@@ -608,3 +609,60 @@
++ 	s := strconv.Quote(string(c))
++ 	return "'" + s[1:len(s)-1] + "'"
++ }
+++
+++// plainStringPrefix counts bytes that leave the scanner in stateInString.
+++// If asciiOnly is set, stop before non-ASCII as well so unquoteBytes can
+++// validate UTF-8 using the normal rune decoder.
+++func plainStringPrefix(data []byte, asciiOnly bool) int {
+++	const low = uint64(0x0101010101010101)
+++	const high = 0x80 * low
+++	i := 0
+++	for ; i+8 <= len(data); i += 8 {
+++		x := binary.LittleEndian.Uint64(data[i:])
+++		q, b := x^('"'*low), x^('\\'*low)
+++		special := ((q - low) &^ q) | ((b - low) &^ b) | ((x - 0x20*low) &^ x)
+++		if asciiOnly {
+++			special |= x
+++		}
+++		if special&high != 0 {
+++			break
+++		}
+++	}
+++	for i < len(data) {
+++		c := data[i]
+++		if c == '"' || c == '\\' || c < 0x20 || (asciiOnly && c >= 0x80) {
+++			break
+++		}
+++		i++
+++	}
+++	return i
+++}
+++
+++// stringChunk checks ordinary characters and complete escape sequences while
+++// the scanner is in stateInString. Leave the first boundary, incomplete escape,
+++// or invalid byte to the scalar state machine for identical error offsets.
+++func stringChunk(data []byte) int {
+++	i := 0
+++	for {
+++		i += plainStringPrefix(data[i:], false)
+++		if i+1 >= len(data) || data[i] != '\\' {
+++			return i
+++		}
+++		switch data[i+1] {
+++		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+++			i += 2
+++		case 'u':
+++			if i+6 > len(data) {
+++				return i
+++			}
+++			for _, c := range data[i+2 : i+6] {
+++				if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+++					return i
+++				}
+++			}
+++			i += 6
+++		default:
+++			return i
+++		}
+++	}
+++}
+diff --git a/toolchain/scanner_arm64.patch b/toolchain/scanner_arm64.patch
+new file mode 100644
+index 0000000..abd919c
+--- /dev/null
++++ b/toolchain/scanner_arm64.patch
+@@ -0,0 +1,43 @@
++--- scanner.go
+++++ scanner.go
++@@ -14,7 +14,6 @@
++ // before diving into the scanner itself.
++ 
++ import (
++-	"encoding/binary"
++ 	"strconv"
++ 	"sync"
++ )
++@@ -613,30 +612,8 @@
++ // plainStringPrefix counts bytes that leave the scanner in stateInString.
++ // If asciiOnly is set, stop before non-ASCII as well so unquoteBytes can
++ // validate UTF-8 using the normal rune decoder.
++-func plainStringPrefix(data []byte, asciiOnly bool) int {
++-	const low = uint64(0x0101010101010101)
++-	const high = 0x80 * low
++-	i := 0
++-	for ; i+8 <= len(data); i += 8 {
++-		x := binary.LittleEndian.Uint64(data[i:])
++-		q, b := x^('"'*low), x^('\\'*low)
++-		special := ((q - low) &^ q) | ((b - low) &^ b) | ((x - 0x20*low) &^ x)
++-		if asciiOnly {
++-			special |= x
++-		}
++-		if special&high != 0 {
++-			break
++-		}
++-	}
++-	for i < len(data) {
++-		c := data[i]
++-		if c == '"' || c == '\\' || c < 0x20 || (asciiOnly && c >= 0x80) {
++-			break
++-		}
++-		i++
++-	}
++-	return i
++-}
+++//go:noescape
+++func plainStringPrefix(data []byte, asciiOnly bool) int
++ 
++ // stringChunk checks ordinary characters and complete escape sequences while
++ // the scanner is in stateInString. Leave the first boundary, incomplete escape,
+diff --git a/toolchain/stream.patch b/toolchain/stream.patch
+new file mode 100644
+index 0000000..8b6d55d
+--- /dev/null
++++ b/toolchain/stream.patch
+@@ -0,0 +1,350 @@
++--- stream.go
+++++ stream.go
++@@ -12,13 +12,15 @@
++ 
++ // A Decoder reads and decodes JSON values from an input stream.
++ type Decoder struct {
++-	r       io.Reader
++-	buf     []byte
++-	d       decodeState
++-	scanp   int   // start of unread data in buf
++-	scanned int64 // amount of data already scanned
++-	scan    scanner
++-	err     error
+++	fastValue func([]byte, any) bool
+++	r         io.Reader
+++	buf       []byte
+++	d         decodeState
+++	scanp     int   // start of unread data in buf
+++	scanned   int64 // amount of data already scanned
+++	scan      scanner
+++	err       error
+++	replay    replayError
++ 
++ 	tokenState int
++ 	tokenStack []int
++@@ -32,6 +34,20 @@
++ 	return &Decoder{r: r}
++ }
++ 
+++// ResetWithBuffer prepares a decoder for an independent stream. Preserve no
+++// references into the previous response except reusable scratch storage.
+++func (dec *Decoder) ResetWithBuffer(r io.Reader) {
+++	buf := dec.buf[:0]
+++	if cap(buf) > 1<<20 {
+++		buf = nil
+++	}
+++	*dec = Decoder{r: r, buf: buf}
+++}
+++
+++// SetValueDecoder optionally supplies a typed decoder for a syntax-checked
+++// value. Returning false leaves v untouched and selects the normal decoder.
+++func (dec *Decoder) SetValueDecoder(fn func([]byte, any) bool) { dec.fastValue = fn }
+++
++ // UseNumber causes the Decoder to unmarshal a number into an interface{} as a
++ // Number instead of as a float64.
++ func (dec *Decoder) UseNumber() { dec.d.useNumber = true }
++@@ -70,7 +86,9 @@
++ 	// Don't save err from unmarshal into dec.err:
++ 	// the connection is still usable since we read a complete JSON
++ 	// object from it before the error happened.
++-	err = dec.d.unmarshal(v)
+++	if dec.fastValue == nil || !dec.fastValue(dec.d.data, v) {
+++		err = dec.d.unmarshal(v)
+++	}
++ 
++ 	// fixup token streaming state
++ 	dec.tokenValueEnd()
++@@ -88,6 +106,10 @@
++ // It returns the length of the encoding.
++ func (dec *Decoder) readValue() (int, error) {
++ 	dec.scan.reset()
+++	if n := completeContainerLen(dec.buf[dec.scanp:]); n > 0 {
+++		dec.scan.bytes += int64(n)
+++		return n, nil
+++	}
++ 
++ 	scanp := dec.scanp
++ 	var err error
++@@ -101,6 +123,18 @@
++ 			c := dec.buf[scanp]
++ 			dec.scan.bytes++
++ 			switch dec.scan.step(&dec.scan, c) {
+++			case scanBeginLiteral:
+++				if c == '"' {
+++					rest := dec.buf[scanp+1:]
+++					var n int
+++					if stack := dec.scan.parseState; len(stack) > 0 && stack[len(stack)-1] == parseObjectKey {
+++						n = compactKeyPrefix(rest)
+++					} else {
+++						n = stringChunk(rest)
+++					}
+++					scanp += n
+++					dec.scan.bytes += int64(n)
+++				}
++ 			case scanEnd:
++ 				// scanEnd is delayed one byte so we decrement
++ 				// the scanner bytes count by 1 to ensure that
++@@ -509,3 +543,262 @@
++ func (dec *Decoder) InputOffset() int64 {
++ 	return dec.scanned + int64(dec.scanp)
++ }
+++
+++// Starting inside an object key, consume complete compact key/scalar pairs
+++// followed by comma and the opening quote of the next key. Each such sequence
+++// returns the scanner to exactly the same state and nesting depth. Stop before
+++// any unsupported value, whitespace, buffer boundary or invalid syntax.
+++func compactKeyPrefix(data []byte) int {
+++	pos := 0
+++	for {
+++		endKey := pos + stringChunk(data[pos:])
+++		if endKey+2 >= len(data) || data[endKey] != '"' || data[endKey+1] != ':' {
+++			return endKey
+++		}
+++		start := endKey + 2
+++		end := start
+++		switch data[start] {
+++		case '"':
+++			end = start + 1 + stringChunk(data[start+1:])
+++			if end >= len(data) || data[end] != '"' {
+++				return endKey
+++			}
+++			end++
+++		case 't':
+++			if !bytes.HasPrefix(data[start:], []byte("true")) {
+++				return endKey
+++			}
+++			end += 4
+++		case 'f':
+++			if !bytes.HasPrefix(data[start:], []byte("false")) {
+++				return endKey
+++			}
+++			end += 5
+++		case 'n':
+++			if !bytes.HasPrefix(data[start:], []byte("null")) {
+++				return endKey
+++			}
+++			end += 4
+++		default:
+++			if data[end] == '-' {
+++				end++
+++			}
+++			if end >= len(data) {
+++				return endKey
+++			}
+++			if data[end] == '0' {
+++				end++
+++			} else {
+++				if data[end] < '1' || data[end] > '9' {
+++					return endKey
+++				}
+++				for end < len(data) && data[end] >= '0' && data[end] <= '9' {
+++					end++
+++				}
+++			}
+++		}
+++		if end+1 >= len(data) || data[end] != ',' || data[end+1] != '"' {
+++			return endKey
+++		}
+++		pos = end + 2
+++	}
+++}
+++
+++// Prefill reads the stream to its end before decoding. The bytes and the
+++// final read error are replayed in their original order, so the scanner sees
+++// exactly the same input sequence as with incremental refills.
+++func (dec *Decoder) Prefill() {
+++	const minRead = 512
+++	for {
+++		if cap(dec.buf)-len(dec.buf) < minRead {
+++			newBuf := make([]byte, len(dec.buf), 2*cap(dec.buf)+minRead)
+++			copy(newBuf, dec.buf)
+++			dec.buf = newBuf
+++		}
+++		n, err := dec.r.Read(dec.buf[len(dec.buf):cap(dec.buf)])
+++		dec.buf = dec.buf[0 : len(dec.buf)+n]
+++		if err != nil {
+++			dec.replay.err = err
+++			dec.r = &dec.replay
+++			return
+++		}
+++	}
+++}
+++
+++type replayError struct{ err error }
+++
+++func (r *replayError) Read([]byte) (int, error) { return 0, r.err }
+++
+++// completeContainerLen returns the length (including leading whitespace) of a
+++// syntactically valid top-level object or array that is complete in data, or
+++// 0 when that cannot be established quickly. It accepts only a subset of what
+++// the scanner accepts, so a zero result just selects the scanner.
+++func completeContainerLen(data []byte) int {
+++	i := skipJSONSpace(data, 0)
+++	if i >= len(data) || (data[i] != '{' && data[i] != '[') {
+++		return 0
+++	}
+++	end := validValueEnd(data, i, 0)
+++	if end <= 0 {
+++		return 0
+++	}
+++	return end
+++}
+++
+++func skipJSONSpace(data []byte, i int) int {
+++	for i < len(data) && data[i] <= ' ' && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+++		i++
+++	}
+++	return i
+++}
+++
+++func validStringEnd(data []byte, i int) int {
+++	// data[i] == '"'. Short plain strings (most keys) are checked inline.
+++	i++
+++	for k := 0; k < 24 && i < len(data); k++ {
+++		c := data[i]
+++		if c == '"' {
+++			return i + 1
+++		}
+++		if c < 0x20 || c == '\\' {
+++			break
+++		}
+++		i++
+++	}
+++	if i >= len(data) {
+++		return -1
+++	}
+++	i += stringChunk(data[i:])
+++	if i >= len(data) || data[i] != '"' {
+++		return -1
+++	}
+++	return i + 1
+++}
+++
+++// validValueEnd validates the value starting at data[i] (not whitespace) and
+++// returns the offset just after it, or -1.
+++func validValueEnd(data []byte, i, depth int) int {
+++	if i >= len(data) {
+++		return -1
+++	}
+++	switch c := data[i]; c {
+++	case '{':
+++		if depth >= 1000 {
+++			return -1
+++		}
+++		i = skipJSONSpace(data, i+1)
+++		if i < len(data) && data[i] == '}' {
+++			return i + 1
+++		}
+++		for {
+++			if i >= len(data) || data[i] != '"' {
+++				return -1
+++			}
+++			if i = validStringEnd(data, i); i < 0 {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i)
+++			if i >= len(data) || data[i] != ':' {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i+1)
+++			if i = validValueEnd(data, i, depth+1); i < 0 {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i)
+++			if i >= len(data) {
+++				return -1
+++			}
+++			if data[i] == '}' {
+++				return i + 1
+++			}
+++			if data[i] != ',' {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i+1)
+++		}
+++	case '[':
+++		if depth >= 1000 {
+++			return -1
+++		}
+++		i = skipJSONSpace(data, i+1)
+++		if i < len(data) && data[i] == ']' {
+++			return i + 1
+++		}
+++		for {
+++			if i = validValueEnd(data, i, depth+1); i < 0 {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i)
+++			if i >= len(data) {
+++				return -1
+++			}
+++			if data[i] == ']' {
+++				return i + 1
+++			}
+++			if data[i] != ',' {
+++				return -1
+++			}
+++			i = skipJSONSpace(data, i+1)
+++		}
+++	case '"':
+++		return validStringEnd(data, i)
+++	case 't':
+++		if bytes.HasPrefix(data[i:], []byte("true")) {
+++			return i + 4
+++		}
+++		return -1
+++	case 'f':
+++		if bytes.HasPrefix(data[i:], []byte("false")) {
+++			return i + 5
+++		}
+++		return -1
+++	case 'n':
+++		if bytes.HasPrefix(data[i:], []byte("null")) {
+++			return i + 4
+++		}
+++		return -1
+++	default:
+++		// Numbers are only ever nested here; the closing container byte
+++		// terminates them, so no lookahead past the buffer is needed.
+++		if c == '-' {
+++			i++
+++			if i >= len(data) {
+++				return -1
+++			}
+++		}
+++		switch {
+++		case data[i] == '0':
+++			i++
+++		case data[i] >= '1' && data[i] <= '9':
+++			i++
+++			for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+++				i++
+++			}
+++		default:
+++			return -1
+++		}
+++		if i < len(data) && data[i] == '.' {
+++			i++
+++			if i >= len(data) || data[i] < '0' || data[i] > '9' {
+++				return -1
+++			}
+++			for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+++				i++
+++			}
+++		}
+++		if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
+++			i++
+++			if i < len(data) && (data[i] == '+' || data[i] == '-') {
+++				i++
+++			}
+++			if i >= len(data) || data[i] < '0' || data[i] > '9' {
+++				return -1
+++			}
+++			for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+++				i++
+++			}
+++		}
+++		return i
+++	}
+++}
+diff --git a/toolchain/string_arm64.s.in b/toolchain/string_arm64.s.in
+new file mode 100644
+index 0000000..067aa35
+--- /dev/null
++++ b/toolchain/string_arm64.s.in
+@@ -0,0 +1,59 @@
++#include "textflag.h"
++
++// Return the first byte requiring the scalar JSON scanner. Every vector load
++// is entirely within data. An optional high-bit mask also stops at non-ASCII.
++TEXT ·plainStringPrefix(SB), NOSPLIT, $0-40
++ MOVD data_base+0(FP), R0
++ MOVD data_len+8(FP), R1
++ MOVBU asciiOnly+24(FP), R2
++ MOVD R0, R3
++ CMP $16, R1
++ BLT tail
++ VMOVI $34,V1.B16
++ VMOVI $92,V2.B16
++ VMOVI $0,V3.B16
++ LSL $7,R2,R4
++ VMOV R4,V4.B16
++vector:
++ VLD1 (R3),[V0.B16]
++ VCMEQ V0.B16,V1.B16,V5.B16
++ VCMEQ V0.B16,V2.B16,V6.B16
++ VUSHR $5,V0.B16,V7.B16
++ VCMEQ V3.B16,V7.B16,V7.B16
++ VAND V4.B16,V0.B16,V0.B16
++ VORR V5.B16,V6.B16,V5.B16
++ VORR V7.B16,V0.B16,V7.B16
++ VORR V7.B16,V5.B16,V5.B16
++ VMOV V5.D[0], R5
++ CBNZ R5,found
++ VMOV V5.D[1], R5
++ CBNZ R5,upper
++ ADD $16,R3
++ SUB $16,R1
++ CMP $16,R1
++ BGE vector
++tail:
++ CBZ R1,done
++ MOVBU (R3),R4
++ CMP $32,R4
++ BLO done
++ CMP $34,R4
++ BEQ done
++ CMP $92,R4
++ BEQ done
++ CBZ R2,advance
++ TBNZ $7,R4,done
++advance:
++ ADD $1,R3
++ SUB $1,R1
++ B tail
++upper:
++ ADD $8,R3
++found:
++ RBIT R5,R5
++ CLZ R5,R5
++ ADD R5>>3,R3,R3
++done:
++ SUB R0,R3,R6
++ MOVD R6,ret+32(FP)
++ RET
+diff --git a/toolchain/validator.patch b/toolchain/validator.patch
+new file mode 100644
+index 0000000..425177e
+--- /dev/null
++++ b/toolchain/validator.patch
+@@ -0,0 +1,66 @@
++--- validator.go
+++++ validator.go
++@@ -9,6 +9,7 @@
++ 
++ // per validate construct
++ type validate struct {
+++	indexFields    map[[2]string][]cField
++ 	v              *Validate
++ 	top            reflect.Value
++ 	ns             []byte
++@@ -29,6 +30,36 @@
++ 	hasExcludes    bool
++ }
++ 
+++// Cache the names used by dive for slice indices. Field values, validation
+++// tags, order and error construction still go through traverseField.
+++func (v *validate) sliceFields(cf *cField, count int) []cField {
+++	if count > 256 {
+++		count = 256
+++	}
+++	key := [2]string{cf.name, cf.altName}
+++	fields := v.indexFields[key]
+++	if len(fields) >= count {
+++		return fields[:count]
+++	}
+++	if v.indexFields == nil {
+++		v.indexFields = make(map[[2]string][]cField)
+++	}
+++	if len(fields) == 0 && len(v.indexFields) >= 16 {
+++		return nil
+++	}
+++	for i := len(fields); i < count; i++ {
+++		suffix := "[" + strconv.Itoa(i) + "]"
+++		name := cf.name + suffix
+++		other := name
+++		if !cf.namesEqual {
+++			other = cf.altName + suffix
+++		}
+++		fields = append(fields, cField{name: name, altName: other})
+++	}
+++	v.indexFields[key] = fields
+++	return fields
+++}
+++
++ // parent and current will be the same the first run of validateStruct
++ func (v *validate) validateStruct(ctx context.Context, parent reflect.Value, current reflect.Value, typ reflect.Type, ns []byte, structNs []byte, ct *cTag) {
++ 
++@@ -269,10 +300,17 @@
++ 			switch kind {
++ 			case reflect.Slice, reflect.Array:
++ 
+++				fields := v.sliceFields(cf, current.Len())
+++				for i := range fields {
+++					v.traverseField(ctx, parent, current.Index(i), ns, structNs, &fields[i], ct)
+++				}
+++				if len(fields) == current.Len() {
+++					return
+++				}
++ 				var i64 int64
++ 				reusableCF := &cField{}
++ 
++-				for i := 0; i < current.Len(); i++ {
+++				for i := len(fields); i < current.Len(); i++ {
++ 
++ 					i64 = int64(i)
++ 
+diff --git a/toolchain/x25519.patch b/toolchain/x25519.patch
+new file mode 100644
+index 0000000..ec9c3f3
+--- /dev/null
++++ b/toolchain/x25519.patch
+@@ -0,0 +1,98 @@
++--- x25519.go
+++++ x25519.go
++@@ -4,13 +4,27 @@
++ 
++ package ecdh
++ 
+++/*
+++#cgo LDFLAGS: -l:libsodium.a
+++int sodium_init(void);
+++int crypto_scalarmult_curve25519(unsigned char*,const unsigned char*,const unsigned char*);
+++int crypto_scalarmult_curve25519_base(unsigned char*,const unsigned char*);
+++*/
+++import "C"
+++
++ import (
++-	"crypto/internal/edwards25519/field"
++ 	"crypto/internal/randutil"
++ 	"errors"
++ 	"io"
+++	"unsafe"
++ )
++ 
+++func init() {
+++	if C.sodium_init() < 0 {
+++		panic("libsodium initialization failed")
+++	}
+++}
+++
++ var (
++ 	x25519PublicKeySize    = 32
++ 	x25519PrivateKeySize   = 32
++@@ -59,8 +73,7 @@
++ 		curve:     key.curve,
++ 		publicKey: make([]byte, x25519PublicKeySize),
++ 	}
++-	x25519Basepoint := [32]byte{9}
++-	x25519ScalarMult(k.publicKey, key.privateKey, x25519Basepoint[:])
+++	C.crypto_scalarmult_curve25519_base((*C.uchar)(unsafe.Pointer(&k.publicKey[0])), (*C.uchar)(unsafe.Pointer(&key.privateKey[0])))
++ 	return k
++ }
++ 
++@@ -84,53 +97,7 @@
++ }
++ 
++ func x25519ScalarMult(dst, scalar, point []byte) {
++-	var e [32]byte
++-
++-	copy(e[:], scalar[:])
++-	e[0] &= 248
++-	e[31] &= 127
++-	e[31] |= 64
++-
++-	var x1, x2, z2, x3, z3, tmp0, tmp1 field.Element
++-	x1.SetBytes(point[:])
++-	x2.One()
++-	x3.Set(&x1)
++-	z3.One()
++-
++-	swap := 0
++-	for pos := 254; pos >= 0; pos-- {
++-		b := e[pos/8] >> uint(pos&7)
++-		b &= 1
++-		swap ^= int(b)
++-		x2.Swap(&x3, swap)
++-		z2.Swap(&z3, swap)
++-		swap = int(b)
++-
++-		tmp0.Subtract(&x3, &z3)
++-		tmp1.Subtract(&x2, &z2)
++-		x2.Add(&x2, &z2)
++-		z2.Add(&x3, &z3)
++-		z3.Multiply(&tmp0, &x2)
++-		z2.Multiply(&z2, &tmp1)
++-		tmp0.Square(&tmp1)
++-		tmp1.Square(&x2)
++-		x3.Add(&z3, &z2)
++-		z2.Subtract(&z3, &z2)
++-		x2.Multiply(&tmp1, &tmp0)
++-		tmp1.Subtract(&tmp1, &tmp0)
++-		z2.Square(&z2)
++-
++-		z3.Mult32(&tmp1, 121666)
++-		x3.Square(&x3)
++-		tmp0.Add(&tmp0, &z3)
++-		z3.Multiply(&x1, &z2)
++-		z2.Multiply(&tmp1, &tmp0)
++-	}
++-
++-	x2.Swap(&x3, swap)
++-	z2.Swap(&z3, swap)
++-
++-	z2.Invert(&z2)
++-	x2.Multiply(&x2, &z2)
++-	copy(dst[:], x2.Bytes())
+++	if C.crypto_scalarmult_curve25519((*C.uchar)(unsafe.Pointer(&dst[0])), (*C.uchar)(unsafe.Pointer(&scalar[0])), (*C.uchar)(unsafe.Pointer(&point[0]))) != 0 {
+++		clear(dst)
+++	}
++ }

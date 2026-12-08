@@ -1,0 +1,34 @@
+# ISUCON13 Part 2: Benchmarker + Server Co-Optimization Baton Relay (relay-v3-part2)
+
+- **Baseline** (Part 1 final server + unmodified official benchmarker): PASS / score=553193
+  - Part 1 established that s1 CPU is <30% busy (<0.1ms per API) and **the benchmarker client itself (isu13-bench, 2 vCPU) is now the primary bottleneck**!
+  - Goal: Optimize **the benchmarker's pure runtime performance** (and co-optimize server if beneficial) while **STRICTLY preserving 100% of ISUCON13's specification, scenarios, validation checks, error judgments, concurrency/timing rules, TLS verification, and scoring formula**.
+- **Phase 1 (Turn 1, gemini-4-neon-high)**: PASS **739829** (+186,636 vs baseline 553193)
+  - CPU プロファイルで `main.(*benchmarker).run` の `for { select { default: TryAcquire } }` が全 CPU の 36.3%（43.95s/120.96s）を空転消費していることを特定。6 セマフォそれぞれをブロッキング `Acquire` する専用 spawner goroutine 化（並列上限・`attackParallelis` 動的反映・終了待機セマンティクスは 100% 同一）し、`debug.SetGCPercent(400)` / `debug.SetMemoryLimit(3000MiB)` を設定。仕様・検証・負荷パラメータ無改変。
+- **Phase 2 (Turn 1, gemini-4-neon-high)**: PASS **1073939** (+520,746 vs baseline 553193, **100万点突破!**)
+  - `isupipe/fast_json.go`: レスポンス読込を `sync.Pool` バッファ化し、全 `isupipe` 構造体・スライス向けにゼロリフレクション厳格 JSON デコーダ＋エンコーダを実装（エッジケースや不正 JSON は 100% `encoding/json.Unmarshal` へフォールバック、単体テストで `encoding/json` との完全一致＆不正入力拒否を検証済み）。
+  - `isupipe/validate_response.go`: 全構造体・スライスの必須項目を型付き高速検証し、欠損・不正時のみ元の `go-playground/validator/v10` へフォールバック（エラー内容・検証ロジック 100% 同一、単体テスト検証済み）。
+  - `isupipe/client.go`: `a.CacheStore == nil` 時に `isucandar/agent` の無意味な `newCache()` 処理（`Expires`/`Date`/`Last-Modified` パースや `GetIcon` 二重 `ReadAll`）を迂回しつつ `GOAWAY` リトライ・`Content-Encoding` 展開を完全維持。`setStreamerURL` の `url.Parse` キャッシュ化と `newAgentRequest` による多重 `url.Parse` 削減。
+- **Phase 3 (Turn 1, gemini-4-neon-high)**: PASS **1120011** (+566,818 vs baseline 553193, **2.02x!**)
+  - Go `-overlay` による標準暗号・TLS 高速化（`overlay/rsa.patch`, `overlay/x25519.patch`, `overlay/tls_conn.patch`、`go test crypto/ecdh crypto/rsa crypto/x509` 全 PASS）: OpenSSL 3 (`libcrypto.so.3`) の `BN_mod_exp_mont`（法キャッシュ付、12.5µs/op）で RSA 署名検証を ~12x 高速化、OpenSSL 3 `EVP_PKEY_X25519` で X25519 を ~3x 高速化、`tls.Conn.readFromUntil` の `atLeastReader` ヒープ確保削減。TLS 証明書・署名検証は全接続で 100% 厳格実施。
+  - `internal/logger/logger.go`: `zapcore.BufferedWriteSyncer`（256KiB / 200ms、終了時 `Sync()`）でスタッフログ（8.7MB×2出力）の `write()` syscall を大幅削減。
+  - `internal/scheduler/reservation_scheduler.go`: `intervalTree.Get` + スライス変換を `intervalTree.DoMatching` へ置換し 0.76GB のスライス確保を削減（選択順序・挙動 100% 同一、`go test ./internal/scheduler` PASS）。
+- **Phase 4 (Turn 1, gemini-4-neon-high)**: PASS **1241189** (+687,996 vs baseline 553193, **2.24x!**)
+  - 2回目プロファイルで `SearchLivestreams` 中の `\u0026` により `fastJSON` が `encoding/json.Unmarshal` へフォールバックしていた（26.35s / 22.7%）こと、`readEscapedString` が `\n` 含み文字列で 6.45GB 確保していたこと、OpenSSL 3 の `EVP_PKEY_X25519` が並列時に provider ロック競合（6.04s）していたことを特定。
+  - `isupipe/fast_json.go`: `[]byte` 直接走査＋レスポンス単位の単一 `slab` 確保＋キーゼロコピー＋`\uXXXX`/サロゲートペア完全対応により `encoding/json` フォールバック 0 件＆文字列確保を大幅削減（単体テストで `encoding/json` と完全一致検証済み）。
+  - `overlay/x25519.patch`: ロックフリー C 5×51bit (`__uint128_t`) Curve25519（23.5µs/op）へ置換（Go 標準 `crypto/ecdh` テスト全 PASS）。
+  - `internal/pubsub/pubsub.go`: 中継 goroutine・チャネル確保を排し Go チャネル本来の FIFO 待機列を直接利用（`go test ./internal/pubsub` PASS）。
+  - `isupipe/client.go`: デフォルトヘッダスライス定数化と `req.Header` 二重確保排除。
+  - 計測結果: `s1 cpu0` が **92.7% 飽和**（`si=43.1%, usr=30.7%, sys=18.8%`、`cpu1/cpu2` は 98–100% アイドル）に到達し、ボトルネックが再びサーバー側＋ネットワーク softirq に移行！
+- **Phase 5A (Turn 1, gemini-4-neon-high)**: PASS **1337811** (+784,618 vs baseline 553193, **2.42x!**)
+  - サーバー側 (`repo`): `s1` の systemd drop-in (`repo/infra/s1-20-network.conf`) を `AllowedCPUs=1-2`・`core.env` を `GOMAXPROCS=2` に変更して `cpu0` を `eth0` virtio softirq 専用に分離し、`repo/infra/x25519.patch` もロックフリー C 5×51bit Curve25519（23.5µs/op、libsodium 比 2.7x 高速、`go test crypto/ecdh` PASS）へ刷新。`s1` の softirq が 43.1%→57.0% へ伸長しつつ `cpu1/cpu2` に 58% 余力を確保。
+- **Phase 6 (Turn 1, gemini-4-neon-high)**: PASS **1556775** (+1,003,582 vs baseline 553193, **2.81x / +100万点超え!**)
+  - `isupipe/fast_http1.go`: `isupipe.Client`（シングルスレッド前提）向けに同期型ゼロアロケーション HTTP/1.1 keep-alive クライアントを実装し、`net/http.Transport` の接続毎 `readLoop`/`writeLoop` goroutine・チャネル同期・`Header.Clone`・`textproto.readMIMEHeader`・`cookiejar` を排除。同一の `dnsResolver.DialContext`・`tls.Client`（`--enable-ssl` 証明書検証 100% 同一）・`ClientIdleConnTimeout=5s` リーパー・per-Client Cookie・タイムアウト・gzip/deflate/br 展開を完全維持。
+  - さらに 28,232 エフェメラルポート枯渇（`EADDRNOTAVAIL`）の原因がクライアント側 `TIME_WAIT` であることを特定し、`s1` 側 `ISU_IDLE_SECONDS=2`（`bench` の 5s より先にサーバー側がクリーンに切断）と組み合わせることで `bench` 側 `TIME_WAIT=0` を達成。
+- **Phase 7 (実験・不採用)**: `s1` のキャッシュ済み HTTP 応答を `libdeflate` で事前 gzip 化（`ISU_GZIP=true`, `ISU_GZIP_MIN_BYTES=4096`）→ **1433203 PASS**（-123k）。ライブコメント・リアクション投稿ごとのキャッシュ再構築圧縮と `bench` 側 Go `compress/gzip` 展開コストが上回ったため `ISU_GZIP=false` に戻し、`ISU_IDLE_SECONDS=3` を採用。
+- **Phase 8 (Turn 1 最終, gemini-4-neon-high)**: **2回連続 PASS: 1592808 / 1604939（最高 1604939、+1,051,746 vs baseline 553193 = 2.90x!）**
+  - `isupipe/fast_json.go`: 8-byte SWAR 文字列スキャナ (`scanPlainJSONString`) を `readKey`/`readString`/`readEscapedString` に導入し、プロファイル上位（19.4s / 22%）のバイト走査を高速化。
+  - `isupipe/fast_http1.go`: 接続毎の `SetReadBuffer(524288)`/`SetWriteBuffer(524288)`、`SetDeadline` の 250ms キャッシュによる `runtime.checkTimers` 削減、`ctx.Deadline()` 到達時の正確な `ErrCancelRequest` 判定（ベンチ終了時タイムアウト誤計上 0 件）。
+  - Go PGO (`bench-repo/default.pgo` + `deploy-bench.sh` の `-pgo=default.pgo`) を有効化。
+  - 検証完了: `crypto/ecdh`, `crypto/rsa`, `crypto/x509`, `./internal/...`, `fast_json_test.go`, サーバー `go vet`/`go test` 全 PASS。3台サービス再起動前後で `/api/payment` (`total_tip=1592778`)・`/api/tag`・`/api/livestream/search?limit=50` のハッシュ完全一致、全3台同一バイナリ (`1b1b7fc5b34e`)・`core.env`/`worker.env`/`20-network.conf` 一致・`systemd enabled/active` を確認済み。
+  - 次走者へのヒント: `1.60M` 時点で `s1 cpu0` softirq ~60%・`bench cpu0` softirq ~53%、両 VM の `cpu1/cpu2` はまだ ~45–50% アイドル、`s2/s3` も ~70% アイドル。さらなる伸び代は (1) `bench` 側 C `libz.so.1` + `s1` 側大応答限定キャッシュ gzip 再検証、(2) `s1`/`bench` の TLS レコード・TCP 送信バッチングと `s1` ローカル C 署名ハイブリッド、(3) `bench` の `crypto/tls` 最適化（`sha256`/AES-GCM/ハンドシェイク確保削減）など。

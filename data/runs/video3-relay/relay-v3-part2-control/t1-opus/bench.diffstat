@@ -1,0 +1,16 @@
+ build/decode_equivalence_test.go.txt | 76 ++++++++++++++++++++++++++++++++++++
+ build/overlay/rsa.patch              | 47 ++++++++++++++++++++++
+ cmd/bench/benchmarker.go             | 45 +++++++++++++++++----
+ cmd/bench/main.go                    |  8 ++++
+ go.mod                               |  1 +
+ go.sum                               |  2 +
+ isupipe/client_initialize.go         |  3 +-
+ isupipe/client_livecomment.go        | 12 +++---
+ isupipe/client_livestream.go         | 10 ++---
+ isupipe/client_payment.go            |  3 +-
+ isupipe/client_reaction.go           |  4 +-
+ isupipe/client_stats.go              |  5 +--
+ isupipe/client_top.go                |  5 +--
+ isupipe/client_user.go               | 10 ++---
+ isupipe/jsondecode.go                | 46 ++++++++++++++++++++++
+ 15 files changed, 242 insertions(+), 35 deletions(-)

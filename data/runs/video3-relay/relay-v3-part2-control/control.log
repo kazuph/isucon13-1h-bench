@@ -1,0 +1,40 @@
+[08:19:17] ================================================================
+[08:19:17] Control Experiment START: opus (claude-opus-5-5) from EXACT 553,193 baseline | limit=45m
+[08:19:17] ================================================================
+[08:19:17] Restoring snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3-part2/snapshots/p2-baseline-553193)...
+isu13-s1
+active
+isu13-s2
+active
+isu13-s3
+active
+[08:49:10] Control opus: restart-servers -> official bench...
+[08:49:11] [watch] isu13-s1 state=stopped -> starting...
+[08:49:12] [watch] isu13-s2 state=stopped -> starting...
+[08:49:12] [watch] isu13-s3 state=stopped -> starting...
+[08:50:24] Control opus RESULT: pass=true score=1035492 (diff=482299 vs 553193, msgs=603, elapsed=1858s)
+[08:50:24] ================================================================
+[08:50:24] Control Experiment START: neon (gemini-4-neon-high) from EXACT 553,193 baseline | limit=45m
+[08:50:24] ================================================================
+[08:50:24] Restoring snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3-part2/snapshots/p2-baseline-553193)...
+isu13-s1
+active
+isu13-s2
+active
+isu13-s3
+active
+[09:34:50] Control neon: restart-servers -> official bench...
+[09:36:08] Control neon RESULT: pass=true score=1613067 (diff=1059874 vs 553193, msgs=864, elapsed=2735s)
+[09:36:08] === Restoring Part 2 Final Winner (1,343,064) ===
+[09:36:08] Restoring snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3-part2/snapshots/p2-turn-5-neon-1343064)...
+isu13-s1
+active
+isu13-s2
+active
+isu13-s3
+active
+[09:36:17] === CONTROL EXPERIMENT COMPLETE ===
+{"model":"gpt-6.2-astra","pass":true,"score":1085205,"diff":532012,"peak":1107648,"msgs":631,"note":"Part 2 Turn 1 original run (same 553193 baseline, 45m)"}
+{"model":"claude-opus-5-5","pass":true,"score":1035492,"diff":482299,"msgs":603,"elapsed_s":1858}
+{"model":"gemini-4-neon-high","pass":true,"score":1613067,"diff":1059874,"msgs":864,"elapsed_s":2735}
+[09:36:17] [cleanup] part2-t1-control.sh exiting (rc=0)

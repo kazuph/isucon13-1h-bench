@@ -1,0 +1,22 @@
+ cmd/bench/bench.go                          |    1 +
+ cmd/bench/benchmarker.go                    |  125 +-
+ cmd/bench/main.go                           |    3 +
+ default.pgo                                 |  Bin 0 -> 117903 bytes
+ internal/logger/logger.go                   |   30 +-
+ internal/pubsub/pubsub.go                   |   38 +-
+ internal/scheduler/reservation_scheduler.go |  142 +-
+ isupipe/client.go                           |  195 +-
+ isupipe/client_livecomment.go               |  229 +--
+ isupipe/client_livestream.go                |  215 +-
+ isupipe/client_reaction.go                  |   86 +-
+ isupipe/client_stats.go                     |   60 +-
+ isupipe/client_top.go                       |   54 +-
+ isupipe/client_user.go                      |  216 +-
+ isupipe/fast_http1.go                       |  794 ++++++++
+ isupipe/fast_json.go                        | 2903 +++++++++++++++++++++++++++
+ isupipe/fast_json_test.go                   |  223 ++
+ isupipe/validate_response.go                |  171 ++
+ overlay/rsa.patch                           |  162 ++
+ overlay/tls_conn.patch                      |   26 +
+ overlay/x25519.patch                        |  302 +++
+ 21 files changed, 5240 insertions(+), 735 deletions(-)

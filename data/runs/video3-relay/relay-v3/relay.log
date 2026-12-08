@@ -1,0 +1,81 @@
+[13:35:30] === Round 0 Baseline: pass=true score=513763 msgs=325 ===
+[13:35:30] Saving best snapshot (round-0-baseline-513763)...
+[13:35:31] ================================================================
+[13:35:31] Turn 1/5 START: astra62 (gpt-6.2-astra) | current BEST=513763 | limit=45m
+[13:35:31] ================================================================
+isu13-agent:/home/isucon/.codex/auth.json
+[13:35:34] Sent /goal to Codex tmux (gpt-6.2-astra)
+[14:20:39] Turn 1 (astra62): restart-servers -> official bench...
+[14:22:02] Turn 1 (astra62) RESULT: pass=true score=533755 msgs=166 (prev BEST=513763, elapsed=2791s)
+[14:22:02] Saving best snapshot (turn-1-astra62-533755)...
+[14:22:03] ✅ ADOPTED NEW BEST: 533755 (+19992)
+[14:22:03] ================================================================
+[14:22:03] Turn 2/5 START: opus (claude-opus-5-5) | current BEST=533755 | limit=45m
+[14:22:03] ================================================================
+[18:50:02] === Resuming from Turn 3 | BEST_SCORE=533755 | SNAP=/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755 ===
+[18:50:02] ================================================================
+[18:50:02] Turn 3/5 START: sol62 (gpt-6.2-sol) | current BEST=533755 | limit=45m
+[18:50:02] ================================================================
+isu13-agent:/home/isucon/.codex/auth.json
+[18:50:38] Sent /goal to Codex tmux (gpt-6.2-sol)
+[19:35:03] Turn 3 (sol62): restart-servers -> official bench...
+[19:35:06] [watch] isu13-s3 state=stopped -> starting...
+[19:36:25] Turn 3 (sol62) RESULT: pass=true score=305791 msgs=96 (prev BEST=533755, elapsed=2783s)
+[19:36:25] Restoring best snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755)...
+[19:36:28] ↩️ REVERTED to previous BEST=533755
+[19:36:28] ================================================================
+[19:36:28] Turn 4/5 START: fable (claude-fable-5-2) | current BEST=533755 | limit=45m
+[19:36:28] ================================================================
+[19:40:36] === Resuming from Turn 4 | BEST_SCORE=533755 | SNAP=/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755 ===
+[19:40:36] ================================================================
+[19:40:36] Turn 4/5 START: fable (claude-fable-5-2) | current BEST=533755 | limit=45m
+[19:40:36] ================================================================
+[20:23:03] Turn 4 (fable): restart-servers -> official bench...
+[20:25:25] WARNING: s1 not ready after restart
+[20:25:25] Turn 4 (fable) RESULT: pass=false score=0 msgs=2 (prev BEST=533755, elapsed=2689s)
+[20:25:25] Restoring best snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755)...
+[20:25:27] ↩️ REVERTED to previous BEST=533755
+[20:25:27] ================================================================
+[20:25:27] Turn 5/5 START: neon (gemini-4-neon-high) | current BEST=533755 | limit=45m
+[20:25:27] ================================================================
+[20:28:58] Turn 5 (neon): restart-servers -> official bench...
+[20:29:00] [watch] isu13-s3 state=stopped -> starting...
+[20:31:19] WARNING: s1 not ready after restart
+[20:31:19] Turn 5 (neon) RESULT: pass=false score=0 msgs=2 (prev BEST=533755, elapsed=352s)
+[20:31:19] Restoring best snapshot (/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755)...
+[20:31:21] ↩️ REVERTED to previous BEST=533755
+[20:31:21] === RELAY ROUND 1 COMPLETE! FINAL BEST SCORE: 533755 ===
+{"turn":"r0","model":"neon-seme-2","pass":true,"score":513763,"msgs":325,"status":"baseline"}
+{"turn":"t1","model":"gpt-6.2-astra","pass":true,"score":533755,"diff":19992,"msgs":166,"elapsed_s":2791,"status":"adopted"}
+{"turn":"t2","model":"claude-opus-5-5","pass":true,"score":529834,"msgs":218,"status":"reverted","note":"peak 538375 with ISU_GZIP=false, s1 80% idle -> bench client bottleneck discovered"}
+{"turn":"t3","model":"gpt-6.2-sol","pass":true,"score":305791,"msgs":96,"elapsed_s":2783,"status":"reverted"}
+{"turn":"t4","model":"claude-fable-5-2","pass":false,"score":0,"msgs":2,"elapsed_s":2689,"status":"reverted"}
+{"turn":"t5","model":"gemini-4-neon-high","pass":false,"score":0,"msgs":2,"elapsed_s":352,"status":"reverted"}
+[20:31:21] [cleanup] relay.sh exiting (rc=0)
+[21:59:44] === Resuming from Turn 4 | BEST_SCORE=533755 | SNAP=/Users/kazuph/isucon13-1h-bench/runs/relay-v3/snapshots/turn-1-astra62-533755 ===
+[21:59:44] ================================================================
+[21:59:44] Turn 4/5 START: fable (claude-fable-5-2) | current BEST=533755 | limit=45m
+[21:59:44] ================================================================
+[22:35:38] Turn 4 (fable): restart-servers -> official bench...
+[22:35:40] [watch] isu13-s2 state=stopped -> starting...
+[22:35:40] [watch] isu13-s3 state=stopped -> starting...
+[22:37:00] Turn 4 (fable) RESULT: pass=true score=544016 msgs=192 (prev BEST=533755, elapsed=2236s)
+[22:37:00] Saving best snapshot (turn-4-fable-544016)...
+[22:37:01] ✅ ADOPTED NEW BEST: 544016 (+10261)
+[22:37:01] ================================================================
+[22:37:01] Turn 5/5 START: neon (gemini-4-neon-high) | current BEST=544016 | limit=45m
+[22:37:01] ================================================================
+[23:19:47] Turn 5 (neon): restart-servers -> official bench...
+[23:19:51] [watch] isu13-s1 state=stopped -> starting...
+[23:19:51] [watch] isu13-s2 state=stopped -> starting...
+[23:21:15] Turn 5 (neon) RESULT: pass=true score=553193 msgs=228 (prev BEST=544016, elapsed=2654s)
+[23:21:15] Saving best snapshot (turn-5-neon-553193)...
+[23:21:16] ✅ ADOPTED NEW BEST: 553193 (+9177)
+[23:21:16] === RELAY ROUND 1 COMPLETE! FINAL BEST SCORE: 553193 ===
+{"turn":"r0","model":"neon-seme-2","pass":true,"score":513763,"msgs":325,"status":"baseline"}
+{"turn":"t1","model":"gpt-6.2-astra","pass":true,"score":533755,"diff":19992,"msgs":166,"elapsed_s":2791,"status":"adopted"}
+{"turn":"t2","model":"claude-opus-5-5","pass":true,"score":529834,"msgs":218,"status":"reverted","note":"peak 538375 with ISU_GZIP=false, s1 80% idle -> bench client bottleneck discovered"}
+{"turn":"t3","model":"gpt-6.2-sol","pass":true,"score":305791,"msgs":96,"elapsed_s":2783,"status":"reverted"}
+{"turn":"t4","model":"claude-fable-5-2","pass":true,"score":544016,"diff":10261,"msgs":192,"elapsed_s":2236,"status":"adopted"}
+{"turn":"t5","model":"gemini-4-neon-high","pass":true,"score":553193,"diff":9177,"msgs":228,"elapsed_s":2654,"status":"adopted"}
+[23:21:16] [cleanup] relay.sh exiting (rc=0)

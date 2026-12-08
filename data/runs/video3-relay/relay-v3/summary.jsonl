@@ -1,0 +1,6 @@
+{"turn":"r0","model":"neon-seme-2","pass":true,"score":513763,"msgs":325,"status":"baseline"}
+{"turn":"t1","model":"gpt-6.2-astra","pass":true,"score":533755,"diff":19992,"msgs":166,"elapsed_s":2791,"status":"adopted"}
+{"turn":"t2","model":"claude-opus-5-5","pass":true,"score":529834,"msgs":218,"status":"reverted","note":"peak 538375 with ISU_GZIP=false, s1 80% idle -> bench client bottleneck discovered"}
+{"turn":"t3","model":"gpt-6.2-sol","pass":true,"score":305791,"msgs":96,"elapsed_s":2783,"status":"reverted"}
+{"turn":"t4","model":"claude-fable-5-2","pass":true,"score":544016,"diff":10261,"msgs":192,"elapsed_s":2236,"status":"adopted"}
+{"turn":"t5","model":"gemini-4-neon-high","pass":true,"score":553193,"diff":9177,"msgs":228,"elapsed_s":2654,"status":"adopted"}

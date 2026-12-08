@@ -1,0 +1,6837 @@
+diff --git a/cmd/bench/bench.go b/cmd/bench/bench.go
+index 3eeb9a7..708490f 100644
+--- a/cmd/bench/bench.go
++++ b/cmd/bench/bench.go
+@@ -152,6 +152,7 @@ var run = cli.Command{
+ 		if err != nil {
+ 			return cli.NewExitError(err, 1)
+ 		}
++		defer zap.L().Sync()
+ 
+ 		contestantLogger, err := logger.InitContestantLogger()
+ 		if err != nil {
+diff --git a/cmd/bench/benchmarker.go b/cmd/bench/benchmarker.go
+index 9569d8b..0e37bf6 100644
+--- a/cmd/bench/benchmarker.go
++++ b/cmd/bench/benchmarker.go
+@@ -7,6 +7,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/isucon/isucandar/agent"
+@@ -72,8 +73,10 @@ type benchmarker struct {
+ 	viewerSem        *semaphore.Weighted
+ 	viewerReportSem  *semaphore.Weighted
+ 	spammerSem       *semaphore.Weighted
+-	attackSem        *semaphore.Weighted
+-	attackParallelis int
++	attackSem              *semaphore.Weighted
++	attackParallelis       int
++	attackParallelisAtomic atomic.Int64
++	attackParallelisCh     chan struct{}
+ 
+ 	// login
+ 	streamerLoginSem     *semaphore.Weighted
+@@ -120,7 +123,7 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 	counter.Set(ViewerSpamScenario, 1)
+ 	counter.Set(AggressiveStreamerModerateScenario, 1)
+ 
+-	return &benchmarker{
++	b := &benchmarker{
+ 		contestantLogger:       contestantLogger,
+ 		streamerSem:            semaphore.NewWeighted(weight),
+ 		moderatorSem:           semaphore.NewWeighted(weight),
+@@ -129,6 +132,7 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 		spammerSem:             semaphore.NewWeighted(weight * 2), // 視聴者の２倍はスパム投稿者が潜んでいる
+ 		attackSem:              semaphore.NewWeighted(512),        // 攻撃を段階的に大きくする最大値
+ 		attackParallelis:       2,
++		attackParallelisCh:     make(chan struct{}, 1),
+ 		streamerLoginSem:       semaphore.NewWeighted(weight),
+ 		streamerLoginCounter:   new(LoginCounter),
+ 		viewerLoginSem:         semaphore.NewWeighted(weight),
+@@ -141,6 +145,8 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 		startAt:                time.Now(),
+ 		scenarioCounter:        score.NewScore(ctx),
+ 	}
++	b.attackParallelisAtomic.Store(2)
++	return b
+ }
+ 
+ func (b *benchmarker) ScenarioCounter() score.ScoreTable {
+@@ -257,6 +263,11 @@ loop:
+ 				if new != b.attackParallelis {
+ 					b.contestantLogger.Info("DNS水責め負荷が上昇します", zap.Int("parallelis", new))
+ 					b.attackParallelis = new
++					b.attackParallelisAtomic.Store(int64(new))
++					select {
++					case b.attackParallelisCh <- struct{}{}:
++					default:
++					}
+ 				}
+ 			}
+ 		case <-ctx.Done():
+@@ -348,6 +359,9 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 	var wg sync.WaitGroup
+ 	defer wg.Wait()
+ 
++	var spawnerWg sync.WaitGroup
++	defer spawnerWg.Wait()
++
+ 	childCtx, cancelChildCtx := context.WithCancel(ctx)
+ 	defer cancelChildCtx()
+ 
+@@ -359,60 +373,69 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 	loadAttackLimiter := rate.NewLimiter(rate.Limit(3000), 1)
+ 	go func() { b.loadAttackCoordinator(ctx) }()
+ 
+-	for {
+-		select {
+-		case <-ctx.Done():
+-			b.contestantLogger.Info("ベンチマーク走行を停止します")
+-			return nil
+-		case err := <-violateCh:
+-			b.contestantLogger.Warn("仕様違反が検出されたため、ベンチマーク走行を中断します")
+-			lgr.Warnf("仕様違反エラー: %s", err.Error())
+-			return err
+-		default:
+-			if ok := b.streamerSem.TryAcquire(1); ok {
+-				wg.Add(1)
+-				go func() {
+-					defer wg.Done()
+-					b.loadStreamer(childCtx)
+-				}()
+-			}
+-			if ok := b.viewerSem.TryAcquire(1); ok {
+-				wg.Add(1)
+-				go func() {
+-					defer wg.Done()
+-					b.loadViewer(childCtx)
+-				}()
+-			}
+-			if ok := b.viewerReportSem.TryAcquire(1); ok {
+-				wg.Add(1)
+-				go func() {
+-					defer wg.Done()
+-					b.loadViewerReport(childCtx)
+-				}()
+-			}
+-			if ok := b.moderatorSem.TryAcquire(1); ok {
+-				wg.Add(1)
+-				go func() {
+-					defer wg.Done()
+-					b.loadModerator(childCtx)
+-				}()
+-			}
+-			if ok := b.spammerSem.TryAcquire(1); ok {
++	spawnLoop := func(sem *semaphore.Weighted, fn func(context.Context) error) {
++		spawnerWg.Add(1)
++		go func() {
++			defer spawnerWg.Done()
++			for {
++				if err := sem.Acquire(childCtx, 1); err != nil {
++					return
++				}
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+-					b.loadSpammer(childCtx)
++					fn(childCtx)
+ 				}()
+ 			}
+-			asize := int64(512.0 / float64(b.attackParallelis))
+-			if ok := b.attackSem.TryAcquire(asize); ok {
+-				wg.Add(1)
+-				asize := asize
+-				go func() {
+-					defer wg.Done()
+-					b.loadAttack(childCtx, asize, loadAttackHTTPClient, loadAttackLimiter)
+-				}()
++		}()
++	}
++
++	spawnLoop(b.streamerSem, b.loadStreamer)
++	spawnLoop(b.viewerSem, b.loadViewer)
++	spawnLoop(b.viewerReportSem, b.loadViewerReport)
++	spawnLoop(b.moderatorSem, b.loadModerator)
++	spawnLoop(b.spammerSem, b.loadSpammer)
++
++	spawnerWg.Add(1)
++	go func() {
++		defer spawnerWg.Done()
++		for {
++			p := b.attackParallelisAtomic.Load()
++			asize := int64(512.0 / float64(p))
++			acqCtx, cancelAcq := context.WithCancel(childCtx)
++			doneWatch := make(chan struct{})
++			go func() {
++				select {
++				case <-b.attackParallelisCh:
++					cancelAcq()
++				case <-doneWatch:
++				case <-childCtx.Done():
++				}
++			}()
++			err := b.attackSem.Acquire(acqCtx, asize)
++			close(doneWatch)
++			cancelAcq()
++			if err != nil {
++				if childCtx.Err() != nil {
++					return
++				}
++				continue
+ 			}
++			wg.Add(1)
++			go func(asize int64) {
++				defer wg.Done()
++				b.loadAttack(childCtx, asize, loadAttackHTTPClient, loadAttackLimiter)
++			}(asize)
+ 		}
++	}()
++
++	select {
++	case <-ctx.Done():
++		b.contestantLogger.Info("ベンチマーク走行を停止します")
++		return nil
++	case err := <-violateCh:
++		b.contestantLogger.Warn("仕様違反が検出されたため、ベンチマーク走行を中断します")
++		lgr.Warnf("仕様違反エラー: %s", err.Error())
++		return err
+ 	}
+ }
+diff --git a/cmd/bench/main.go b/cmd/bench/main.go
+index c7f5daa..c29e14e 100644
+--- a/cmd/bench/main.go
++++ b/cmd/bench/main.go
+@@ -4,6 +4,7 @@ import (
+ 	"log"
+ 	"math/rand"
+ 	"os"
++	"runtime/debug"
+ 	"time"
+ 
+ 	"github.com/urfave/cli"
+@@ -12,6 +13,8 @@ import (
+ func init() {
+ 	time.Local = time.UTC
+ 	rand.New(rand.NewSource(time.Now().UnixNano()))
++	debug.SetGCPercent(400)
++	debug.SetMemoryLimit(3000 << 20)
+ }
+ 
+ func main() {
+diff --git a/default.pgo b/default.pgo
+new file mode 100644
+index 0000000..640292e
+Binary files /dev/null and b/default.pgo differ
+diff --git a/internal/logger/logger.go b/internal/logger/logger.go
+index 03d49c4..793dc9c 100644
+--- a/internal/logger/logger.go
++++ b/internal/logger/logger.go
+@@ -1,6 +1,9 @@
+ package logger
+ 
+ import (
++	"os"
++	"time"
++
+ 	"github.com/isucon/isucon13/bench/internal/config"
+ 	"go.uber.org/zap"
+ 	"go.uber.org/zap/zapcore"
+@@ -10,20 +13,27 @@ const loggerName = "isupipe-benchmarker"
+ 
+ // InitZapLogger はzapロガーを初期化します
+ func InitStaffLogger() (*zap.SugaredLogger, error) {
+-	c := zap.NewProductionConfig()
+-	c.Encoding = "console"
+-	c.DisableCaller = false
+-	c.DisableStacktrace = true
+-	c.Level = zap.NewAtomicLevelAt(zapcore.InfoLevel)
+-	c.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+-	c.OutputPaths = []string{config.StaffLogPath, "stderr"}
+-	c.ErrorOutputPaths = []string{"stderr"}
+-	c.Sampling = nil
++	encCfg := zap.NewProductionEncoderConfig()
++	encCfg.EncodeTime = zapcore.ISO8601TimeEncoder
++	enc := zapcore.NewConsoleEncoder(encCfg)
+ 
+-	l, err := c.Build()
++	f, err := os.OpenFile(config.StaffLogPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0666)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	fileWS := &zapcore.BufferedWriteSyncer{
++		WS:            zapcore.AddSync(f),
++		Size:          256 * 1024,
++		FlushInterval: 200 * time.Millisecond,
++	}
++	stderrWS := &zapcore.BufferedWriteSyncer{
++		WS:            zapcore.Lock(os.Stderr),
++		Size:          256 * 1024,
++		FlushInterval: 200 * time.Millisecond,
++	}
++	ws := zapcore.NewMultiWriteSyncer(fileWS, stderrWS)
++	core := zapcore.NewCore(enc, ws, zap.NewAtomicLevelAt(zapcore.InfoLevel))
++	l := zap.New(core, zap.AddCaller())
+ 
+ 	zap.ReplaceGlobals(l.Named("staff-logger"))
+ 
+diff --git a/internal/pubsub/pubsub.go b/internal/pubsub/pubsub.go
+index a40810d..f383be5 100644
+--- a/internal/pubsub/pubsub.go
++++ b/internal/pubsub/pubsub.go
+@@ -5,24 +5,19 @@ import (
+ 	"sync"
+ )
+ 
+-// FIXME: mainで初期化してRunしたのち、ベンチマーカに渡す
+-
+ // PubSub は、Publisherから供給されたアイテムを先着順かつ公平(飢餓しない)にSubscriberに分配します
+-// NOTE: 内部的にチャネルを用いているため、ブロックする場合があります
++// NOTE: Goのチャネルのrecvq自体がFIFO待機列であるため、itemChを直接購読することで同一の公平性をゼロ仲介で実現します
+ type PubSub struct {
+ 	itemCh    chan interface{}
+-	processCh chan chan interface{}
+ 	closeOnce sync.Once
+ }
+ 
+ func NewPubSub(itemCapacity int) *PubSub {
+ 	return &PubSub{
+-		itemCh:    make(chan interface{}, itemCapacity),
+-		processCh: make(chan chan interface{}),
++		itemCh: make(chan interface{}, itemCapacity),
+ 	}
+ }
+ 
+-// NOTE: 誰もSubscriberがいない状態で、itemだけたくさん書き出し続けているとブロックする場合があります(通常想定されない)
+ func (p *PubSub) Publish(ctx context.Context, v interface{}) error {
+ 	select {
+ 	case <-ctx.Done():
+@@ -32,44 +27,21 @@ func (p *PubSub) Publish(ctx context.Context, v interface{}) error {
+ 	}
+ }
+ 
+-// NOTE: アイテム供給ができていないと、Subscribeがブロックする場合があります (通常想定されない)
+ func (p *PubSub) Subscribe(ctx context.Context) (interface{}, error) {
+-	ch := make(chan interface{})
+ 	select {
+ 	case <-ctx.Done():
+ 		return nil, ctx.Err()
+-	case p.processCh <- ch:
+-		// NOTE: processChに書き込みを行うのがSubscribeのみであり、かつ書き込み後即座にchから読み込むのが重要
+-		// processCh書き込み後に読み込みを行わずに寄り道すると、公平に分配するPubSub.Run(context.Context)が停止する
+-		select {
+-		case <-ctx.Done():
+-			return nil, ctx.Err()
+-		case v := <-ch:
+-			return v, nil
+-		}
++	case v := <-p.itemCh:
++		return v, nil
+ 	}
+ }
+ 
+-// Run は、公平にアイテムをSubscriberへ分配します。PublisherやSubScriber動作前に実行しておく必要があります
+ func (p *PubSub) Run(ctx context.Context) {
+-	go func() {
+-		for {
+-			select {
+-			case <-ctx.Done():
+-			case subscriberCh := <-p.processCh:
+-				select {
+-				case <-ctx.Done():
+-				case subscriberCh <- (<-p.itemCh):
+-					close(subscriberCh)
+-				}
+-			}
+-		}
+-	}()
++	// itemCh itself provides FIFO wakeup without an intermediate forwarding goroutine.
+ }
+ 
+ func (p *PubSub) Close() {
+ 	p.closeOnce.Do(func() {
+ 		close(p.itemCh)
+-		close(p.processCh)
+ 	})
+ }
+diff --git a/internal/scheduler/reservation_scheduler.go b/internal/scheduler/reservation_scheduler.go
+index edbf49b..f87b0df 100644
+--- a/internal/scheduler/reservation_scheduler.go
++++ b/internal/scheduler/reservation_scheduler.go
+@@ -2,7 +2,6 @@ package scheduler
+ 
+ import (
+ 	"errors"
+-	"fmt"
+ 	"sync"
+ 
+ 	"github.com/biogo/store/interval"
+@@ -101,6 +100,33 @@ func (r *ReservationScheduler) AbortReservation(reservation *Reservation) {
+ 	r.intTreeStates[int(reservation.id)] = CommitState_None
+ }
+ 
++func (r *ReservationScheduler) findFirstReservation(startAt, endAt int64, wantLong bool) *Reservation {
++	var found *Reservation
++	q := &Reservation{StartAt: startAt, EndAt: endAt}
++	r.intervalTree.DoMatching(func(e interval.IntInterface) bool {
++		res, ok := e.(*Reservation)
++		if !ok {
++			return false
++		}
++		if wantLong {
++			if res.Hours() < config.LongHourThreshold {
++				return false
++			}
++		} else {
++			if res.Hours() >= config.LongHourThreshold {
++				return false
++			}
++		}
++		if state, ok := r.intTreeStates[res.id]; ok && state == CommitState_None {
++			r.intTreeStates[res.id] = CommitState_Inflight
++			found = res
++			return true
++		}
++		return false
++	}, q)
++	return found
++}
++
+ func (r *ReservationScheduler) GetHotShortReservation() (*Reservation, error) {
+ 	r.intTreeMu.Lock()
+ 	defer r.intTreeMu.Unlock()
+@@ -114,31 +140,9 @@ func (r *ReservationScheduler) GetHotShortReservation() (*Reservation, error) {
+ 	}
+ 
+ 	for i := 0; i < len(intervals); i++ {
+-		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
+-		if len(founds) == 0 {
+-			lgr.Warnf("GetHotShortReservation: failed to get reservation from interval tree (founds=0)")
+-			continue
+-		}
+-
+-		reservations, err := ConvertFromIntInterface(founds)
+-		if err != nil {
+-			lgr.Warnf("GetHotShortReservation: failed to convert reservation: %s\n", err.Error())
+-			return nil, err
+-		}
+-
+-		for _, reservation := range reservations {
+-			id := reservation.id
+-			if reservation.Hours() >= config.LongHourThreshold {
+-				continue
+-			}
+-			if state, ok := r.intTreeStates[id]; ok && state == CommitState_None {
+-				r.intTreeStates[id] = CommitState_Inflight
+-				return reservation, nil
+-			}
++		iv := intervals[i]
++		if res := r.findFirstReservation(iv.startAt.Unix(), iv.endAt.Unix(), false); res != nil {
++			return res, nil
+ 		}
+ 	}
+ 
+@@ -159,31 +163,9 @@ func (r *ReservationScheduler) GetHotLongReservation() (*Reservation, error) {
+ 	}
+ 
+ 	for i := 0; i < len(intervals); i++ {
+-		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
+-		if len(founds) == 0 {
+-			lgr.Warnf("GetHotLongReservation: failed to get reservation from interval tree (founds=0)")
+-			continue
+-		}
+-
+-		reservations, err := ConvertFromIntInterface(founds)
+-		if err != nil {
+-			lgr.Warnf("GetHotLongReservation: failed to convert reservation: %s\n", err.Error())
+-			return nil, err
+-		}
+-
+-		for _, reservation := range reservations {
+-			id := reservation.id
+-			if reservation.Hours() < config.LongHourThreshold {
+-				continue
+-			}
+-			if state, ok := r.intTreeStates[id]; ok && state == CommitState_None {
+-				r.intTreeStates[id] = CommitState_Inflight
+-				return reservation, nil
+-			}
++		iv := intervals[i]
++		if res := r.findFirstReservation(iv.startAt.Unix(), iv.endAt.Unix(), true); res != nil {
++			return res, nil
+ 		}
+ 	}
+ 
+@@ -204,32 +186,9 @@ func (r *ReservationScheduler) GetColdShortReservation() (*Reservation, error) {
+ 	}
+ 
+ 	for i := 0; i < len(intervals); i++ {
+-		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
+-		if len(intervals) == 0 {
+-			lgr.Warnf("GetColdShortReservation: failed to get reservation from interval tree (founds=0)")
+-			return nil, fmt.Errorf("no cold short reservation")
+-		}
+-
+-		reservations, err := ConvertFromIntInterface(founds)
+-		if err != nil {
+-			lgr.Warnf("GetColdShortReservation: failed to convert reservation: %s\n", err.Error())
+-			return nil, err
+-		}
+-
+-		for _, reservation := range reservations {
+-			id := reservation.id
+-			if reservation.Hours() >= config.LongHourThreshold {
+-				continue
+-			}
+-
+-			if state, ok := r.intTreeStates[id]; ok && state == CommitState_None {
+-				r.intTreeStates[id] = CommitState_Inflight
+-				return reservation, nil
+-			}
++		iv := intervals[i]
++		if res := r.findFirstReservation(iv.startAt.Unix(), iv.endAt.Unix(), false); res != nil {
++			return res, nil
+ 		}
+ 	}
+ 
+@@ -250,32 +209,9 @@ func (r *ReservationScheduler) GetColdLongReservation() (*Reservation, error) {
+ 	}
+ 
+ 	for i := 0; i < len(intervals); i++ {
+-		interval := intervals[i]
+-		founds := r.intervalTree.Get(&Reservation{
+-			StartAt: interval.startAt.Unix(),
+-			EndAt:   interval.endAt.Unix(),
+-		})
+-		if len(intervals) == 0 {
+-			lgr.Warnf("GetColdLongReservation: failed to get reservation from interval tree (founds=0)")
+-			return nil, fmt.Errorf("no cold long reservation")
+-		}
+-
+-		reservations, err := ConvertFromIntInterface(founds)
+-		if err != nil {
+-			lgr.Warnf("GetColdLongReservation: failed to convert reservation: %s\n", err.Error())
+-			return nil, err
+-		}
+-
+-		for _, reservation := range reservations {
+-			id := reservation.id
+-			if reservation.Hours() < config.LongHourThreshold {
+-				continue
+-			}
+-
+-			if state, ok := r.intTreeStates[id]; ok && state == CommitState_None {
+-				r.intTreeStates[id] = CommitState_Inflight
+-				return reservation, nil
+-			}
++		iv := intervals[i]
++		if res := r.findFirstReservation(iv.startAt.Unix(), iv.endAt.Unix(), true); res != nil {
++			return res, nil
+ 		}
+ 	}
+ 
+diff --git a/isupipe/client.go b/isupipe/client.go
+index 4c50edf..385a5b6 100644
+--- a/isupipe/client.go
++++ b/isupipe/client.go
+@@ -1,14 +1,20 @@
+ package isupipe
+ 
+ import (
++	"compress/flate"
++	"compress/gzip"
+ 	"context"
+ 	"crypto/tls"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
++	"strconv"
++	"strings"
+ 
++	"github.com/dsnet/compress/brotli"
+ 	"github.com/isucon/isucandar/agent"
+ 	"github.com/isucon/isucon13/bench/internal/bencherror"
+ 	"github.com/isucon/isucon13/bench/internal/config"
+@@ -32,11 +38,23 @@ type Client struct {
+ 	themeAgent   *agent.Agent
+ 	themeOptions []agent.AgentOption
+ 
++	// キャッシュ済みの配信者URL構築用（スレッドセーフ不要）
++	lastStreamer     string
++	lastStreamerHost string
++	lastScheme       string
++	lastPort         int
++	streamerURL      url.URL
++
+ 	// 画像ダウンロード用agent
+ 	// キャッシュ可能
+ 	assetAgent   *agent.Agent
+ 	assetOptions []agent.AgentOption
+ 
++	// Direct synchronous zero-alloc HTTP/1.1 keep-alive client (same DNS, TLS verify, 5s idle timeout, per-Client cookies)
++	fastHTTP   *fastHTTP1Client
++	baseScheme string
++	baseHost   string
++
+ 	contestantLogger *zap.Logger
+ }
+ 
+@@ -105,10 +123,26 @@ func NewCustomResolverClient(contestantLogger *zap.Logger, dnsResolver *resolver
+ 		assetOpts = append(assetOpts, customOpt)
+ 	}
+ 
++	var baseScheme, baseHost string
++	if baseAgent.BaseURL != nil {
++		baseScheme = baseAgent.BaseURL.Scheme
++		baseHost = baseAgent.BaseURL.Host
++	}
++	fastClient := newFastHTTP1Client(
++		dnsResolver,
++		baseAgent.HttpClient.Timeout,
++		config.ClientIdleConnTimeout,
++		baseAgent.Name,
++		baseAgent.DefaultAccept,
++	)
++
+ 	client := &Client{
+ 		agent:            baseAgent,
+ 		themeOptions:     themeOpts,
+ 		assetOptions:     assetOpts,
++		fastHTTP:         fastClient,
++		baseScheme:       baseScheme,
++		baseHost:         baseHost,
+ 		contestantLogger: contestantLogger,
+ 	}
+ 	if contestantLogger != nil {
+@@ -128,24 +162,169 @@ func (c *Client) Username() (string, error) {
+ 	return c.username, nil
+ }
+ 
++func (c *Client) streamerHost(streamerName string) (string, string) {
++	if c.lastStreamer == streamerName && c.lastScheme == config.HTTPScheme && c.lastPort == config.TargetPort {
++		return c.lastScheme, c.lastStreamerHost
++	}
++	host := streamerName + "." + config.BaseDomain + ":" + strconv.Itoa(config.TargetPort)
++	c.lastStreamer = streamerName
++	c.lastStreamerHost = host
++	c.lastScheme = config.HTTPScheme
++	c.lastPort = config.TargetPort
++	return c.lastScheme, host
++}
++
+ func (c *Client) setStreamerURL(streamerName string) error {
+-	domain := fmt.Sprintf("%s.%s", streamerName, config.BaseDomain)
+-	baseURL, err := url.Parse(fmt.Sprintf("%s://%s:%d", config.HTTPScheme, domain, config.TargetPort))
++	scheme, host := c.streamerHost(streamerName)
++	c.streamerURL = url.URL{
++		Scheme: scheme,
++		Host:   host,
++	}
++	if c.themeAgent != nil {
++		c.themeAgent.BaseURL = &c.streamerURL
++	}
++	return nil
++}
++
++var (
++	hdrDefaultUA      = []string{agent.DefaultName}
++	hdrDefaultAccept  = []string{agent.DefaultAccept}
++	hdrAcceptEncoding = []string{"gzip, deflate, br"}
++	hdrConnection     = []string{"keep-alive"}
++	hdrContentJSON    = []string{"application/json;charset=utf-8"}
++)
++
++func newAgentRequest(ctx context.Context, a *agent.Agent, method, urlPath, rawQuery string, body io.Reader, contentType string) (*http.Request, error) {
++	if a.BaseURL == nil {
++		req, err := a.NewRequest(method, urlPath, body)
++		if err != nil {
++			return nil, err
++		}
++		if rawQuery != "" {
++			req.URL.RawQuery = rawQuery
++		}
++		if contentType != "" {
++			req.Header.Add("Content-Type", contentType)
++		}
++		return req.WithContext(ctx), nil
++	}
++	req, err := http.NewRequestWithContext(ctx, method, "", body)
+ 	if err != nil {
+-		return err
++		return nil, err
++	}
++	u := req.URL
++	u.Scheme = a.BaseURL.Scheme
++	u.Host = a.BaseURL.Host
++	u.Path = urlPath
++	u.RawQuery = rawQuery
++	req.Host = u.Host
++	h := req.Header
++	if a.Name == agent.DefaultName {
++		h["User-Agent"] = hdrDefaultUA
++	} else {
++		h["User-Agent"] = []string{a.Name}
++	}
++	h["Accept-Encoding"] = hdrAcceptEncoding
++	h["Connection"] = hdrConnection
++	if a.DefaultAccept == agent.DefaultAccept {
++		h["Accept"] = hdrDefaultAccept
++	} else {
++		h["Accept"] = []string{a.DefaultAccept}
++	}
++	if contentType != "" {
++		if contentType == "application/json;charset=utf-8" {
++			h["Content-Type"] = hdrContentJSON
++		} else {
++			h["Content-Type"] = []string{contentType}
++		}
+ 	}
++	return req, nil
++}
+ 
+-	c.themeAgent.BaseURL = baseURL
++type fastGzipReader struct {
++	body io.ReadCloser
++	zr   *gzip.Reader
++}
+ 
+-	return nil
++func (gz *fastGzipReader) Read(p []byte) (int, error) {
++	if gz.zr == nil {
++		var err error
++		gz.zr, err = gzip.NewReader(gz.body)
++		if err != nil {
++			return 0, err
++		}
++	}
++	return gz.zr.Read(p)
++}
++
++func (gz *fastGzipReader) Close() error {
++	return gz.body.Close()
++}
++
++func decompressResponse(res *http.Response) (*http.Response, error) {
++	contentEncoding := res.Header.Get("Content-Encoding")
++	if contentEncoding == "" {
++		return res, nil
++	}
++	var err error
++	var body io.ReadCloser = res.Body
++	encodings := strings.Split(contentEncoding, ",")
++	for i := len(encodings) - 1; i >= 0; i-- {
++		encoding := strings.TrimSpace(encodings[i])
++		switch encoding {
++		case "br":
++			body, err = brotli.NewReader(body, &brotli.ReaderConfig{})
++		case "gzip":
++			body = &fastGzipReader{body: body}
++		case "deflate":
++			body = flate.NewReader(body)
++		case "identity", "":
++		default:
++			err = fmt.Errorf("unknown content encoding: %s: %w", encoding, agent.ErrUnknownContentEncoding)
++		}
++		if err != nil {
++			return nil, err
++		}
++	}
++	res.Header.Del("Content-Length")
++	res.ContentLength = -1
++	res.Uncompressed = true
++	res.Body = body
++	return res, nil
++}
++
++func doAgentFast(ctx context.Context, a *agent.Agent, req *http.Request) (*http.Response, error) {
++	if a.CacheStore != nil {
++		return a.Do(ctx, req)
++	}
++	if req.Context() != ctx {
++		req = req.WithContext(ctx)
++	}
++	for {
++		res, err := a.HttpClient.Do(req)
++		if err != nil {
++			if req.Method == http.MethodGet && strings.Contains(err.Error(), "http2: server sent GOAWAY") && strings.Contains(err.Error(), "ErrCode=NO_ERROR") {
++				continue
++			}
++			return nil, err
++		}
++		return decompressResponse(res)
++	}
++}
++
++func closeBody(resp *http.Response, drained bool) {
++	if !drained && resp.Body != http.NoBody {
++		io.Copy(io.Discard, resp.Body)
++	}
++	resp.Body.Close()
+ }
+ 
+ // sendRequestはagent.Doをラップしたリクエスト送信関数
+ // bencherror.WrapErrorはここで実行しているので、呼び出し側ではwrapしない
+-func sendRequest(ctx context.Context, agent *agent.Agent, req *http.Request) (*http.Response, error) {
+-	endpoint := fmt.Sprintf("%s %s", req.Method, req.URL.EscapedPath())
+-	resp, err := agent.Do(ctx, req)
++func sendRequest(ctx context.Context, a *agent.Agent, req *http.Request) (*http.Response, error) {
++	resp, err := doAgentFast(ctx, a, req)
+ 	if err != nil {
++		endpoint := req.Method + " " + req.URL.EscapedPath()
+ 		var (
+ 			netErr net.Error
+ 		)
+diff --git a/isupipe/client_livecomment.go b/isupipe/client_livecomment.go
+index 39b488d..974a3b5 100644
+--- a/isupipe/client_livecomment.go
++++ b/isupipe/client_livecomment.go
+@@ -1,11 +1,7 @@
+ package isupipe
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -70,41 +66,34 @@ func (c *Client) GetLivecomments(ctx context.Context, livestreamID int64, stream
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/livecomment", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/livecomment"
++	rawQuery := ""
+ 	if o.limitParam != nil {
+-		query := req.URL.Query()
+-		query.Add("limit", strconv.Itoa(o.limitParam.Limit))
+-		req.URL.RawQuery = query.Encode()
++		rawQuery = "limit=" + strconv.Itoa(o.limitParam.Limit)
+ 	}
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, rawQuery, "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	livecomments := []*Livecomment{}
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecomments); err != nil {
+-			return livecomments, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livecomments, err = decodeLivecommentsBytes(respBytes)
++		if err != nil {
++			return livecomments, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, livecomments); err != nil {
++		if err := ValidateSlice(reqStub, livecomments); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -118,36 +107,30 @@ func (c *Client) GetLivecommentReports(ctx context.Context, livestreamID int64,
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/report"
+ 
+-	urlPath := fmt.Sprintf("/api/livestream/%d/report", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	reports := []LivecommentReport{}
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reports); err != nil {
+-			return reports, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		reports, err = decodeLivecommentReportsBytes(respBytes)
++		if err != nil {
++			return reports, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, reports); err != nil {
++		if err := ValidateSlice(reqStub, reports); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -161,36 +144,30 @@ func (c *Client) GetNgwords(ctx context.Context, livestreamID int64, streamerNam
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/ngwords"
+ 
+-	urlPath := fmt.Sprintf("/api/livestream/%d/ngwords", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var ngwords []*NGWord
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&ngwords); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		ngwords, err = decodeNGWordsBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, ngwords); err != nil {
++		if err := ValidateSlice(reqStub, ngwords); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -202,47 +179,36 @@ func (c *Client) PostLivecomment(ctx context.Context, livestreamID int64, stream
+ 	var (
+ 		defaultStatusCode = http.StatusCreated
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+-		r                 = &PostLivecommentRequest{
+-			Comment: comment,
+-			Tip:     int64(tip.Tip),
+-		}
+ 	)
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return nil, 0, bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(int64(len(comment) + 40))
++	*bp = appendPostLivecommentJSON((*bp)[:0], comment, int64(tip.Tip))
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, 0, bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/livecomment", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, urlPath, bytes.NewReader(payload))
+-	if err != nil {
+-		return nil, 0, bencherror.NewInternalError(err)
+-	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/livecomment"
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, urlPath, "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, 0, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, 0, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livecommentResponse *PostLivecommentResponse
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentResponse); err != nil {
+-			return nil, 0, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livecommentResponse, err = decodePostLivecommentResponseBytes(respBytes)
++		if err != nil {
++			return nil, 0, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, livecommentResponse); err != nil {
++		if err := ValidateResponse(reqStub, livecommentResponse); err != nil {
+ 			return nil, 0, err
+ 		}
+ 
+@@ -258,37 +224,29 @@ func (c *Client) ReportLivecomment(ctx context.Context, livestreamID int64, stre
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/livecomment/%d/report", livestreamID, livecommentID)
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, urlPath, nil)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/livecomment/" + strconv.FormatInt(livecommentID, 10) + "/report"
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, urlPath, "", "application/json;charset=utf-8", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+-	var livecommentReport *LivecommentReport
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentReport); err != nil {
+-			return bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		livecommentReport, err := decodeLivecommentReportBytes(respBytes)
++		if err != nil {
++			return bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+ 		if o.validateReportLivecomment {
+-			if err := ValidateResponse(req, livecommentReport); err != nil {
++			if err := ValidateResponse(reqStub, livecommentReport); err != nil {
+ 				return err
+ 			}
+ 		}
+@@ -303,44 +261,31 @@ func (c *Client) Moderate(ctx context.Context, livestreamID int64, streamerName
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/moderate"
++	bp := getBodyBuf(int64(len(ngWord) + 32))
++	*bp = appendModerateJSON((*bp)[:0], ngWord)
+ 
+-	urlPath := fmt.Sprintf("/api/livestream/%d/moderate", livestreamID)
+-	payload, err := json.Marshal(&ModerateRequest{
+-		NGWord: ngWord,
+-	})
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, urlPath, "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, urlPath, bytes.NewBuffer(payload))
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
+-
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+-	var moderateResp *ModerateResponse
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&moderateResp); err != nil {
+-			return bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		moderateResp, err := decodeModerateResponseBytes(respBytes)
++		if err != nil {
++			return bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, moderateResp); err != nil {
++		if err := ValidateResponse(reqStub, moderateResp); err != nil {
+ 			return err
+ 		}
+ 	}
+diff --git a/isupipe/client_livestream.go b/isupipe/client_livestream.go
+index 842a045..67a4b1d 100644
+--- a/isupipe/client_livestream.go
++++ b/isupipe/client_livestream.go
+@@ -1,12 +1,9 @@
+ package isupipe
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+ 	"net/http"
++	"net/url"
+ 	"strconv"
+ 	"time"
+ 
+@@ -53,35 +50,30 @@ func (c *Client) GetLivestream(
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10)
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livestream *Livestream
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livestream, err = decodeLivestreamBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, livestream); err != nil {
++		if err := ValidateResponse(reqStub, livestream); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -98,42 +90,36 @@ func (c *Client) SearchLivestreams(
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, "/api/livestream/search", nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	if o.searchTag != nil {
+-		query := req.URL.Query()
+-		query.Add("tag", o.searchTag.Tag)
+-		req.URL.RawQuery = query.Encode()
++	rawQuery := ""
++	if o.searchTag != nil && o.limitParam != nil {
++		rawQuery = "limit=" + strconv.Itoa(o.limitParam.Limit) + "&tag=" + url.QueryEscape(o.searchTag.Tag)
++	} else if o.searchTag != nil {
++		rawQuery = "tag=" + url.QueryEscape(o.searchTag.Tag)
++	} else if o.limitParam != nil {
++		rawQuery = "limit=" + strconv.Itoa(o.limitParam.Limit)
+ 	}
+ 
+-	if o.limitParam != nil {
+-		query := req.URL.Query()
+-		query.Add("limit", strconv.Itoa(o.limitParam.Limit))
+-		req.URL.RawQuery = query.Encode()
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/livestream/search", rawQuery, "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livestreams []*Livestream
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		livestreams, err = decodeLivestreamsBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if err := ValidateSlice(req, livestreams); err != nil {
++		if err := ValidateSlice(reqStub, livestreams); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -148,31 +134,27 @@ func (c *Client) GetMyLivestreams(ctx context.Context, opts ...ClientOption) ([]
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, "/api/livestream", nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/livestream", "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livestreams []*Livestream
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livestreams, err = decodeLivestreamsBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, livestreams); err != nil {
++		if err := ValidateSlice(reqStub, livestreams); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -187,31 +169,27 @@ func (c *Client) GetUserLivestreams(ctx context.Context, username string, opts .
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, fmt.Sprintf("/api/user/%s/livestream", username), nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/user/"+username+"/livestream", "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livestreams []*Livestream
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livestreams, err = decodeLivestreamsBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, livestreams); err != nil {
++		if err := ValidateSlice(reqStub, livestreams); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -225,40 +203,32 @@ func (c *Client) ReserveLivestream(ctx context.Context, streamerName string, r *
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(512)
++	*bp = appendReserveLivestreamJSON((*bp)[:0], r)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, "/api/livestream/reservation", bytes.NewReader(payload))
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	scheme, host := c.streamerHost(streamerName)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, "/api/livestream/reservation", "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
+-
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var livestream *Livestream
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		livestream, err = decodeLivestreamBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, livestream); err != nil {
++		if err := ValidateResponse(reqStub, livestream); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -272,27 +242,19 @@ func (c *Client) EnterLivestream(ctx context.Context, livestreamID int64, stream
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/enter", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, urlPath, nil)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/enter"
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, _, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, urlPath, "", "application/json;charset=utf-8", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	return nil
+@@ -304,26 +266,19 @@ func (c *Client) ExitLivestream(ctx context.Context, livestreamID int64, streame
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/exit", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodDelete, urlPath, nil)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/exit"
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, _, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodDelete, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	return nil
+diff --git a/isupipe/client_reaction.go b/isupipe/client_reaction.go
+index fcd4960..d6c6f8d 100644
+--- a/isupipe/client_reaction.go
++++ b/isupipe/client_reaction.go
+@@ -1,11 +1,7 @@
+ package isupipe
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -30,41 +26,34 @@ func (c *Client) GetReactions(ctx context.Context, livestreamID int64, streamerN
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/reaction", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/reaction"
++	rawQuery := ""
+ 	if o.limitParam != nil {
+-		query := req.URL.Query()
+-		query.Add("limit", strconv.Itoa(o.limitParam.Limit))
+-		req.URL.RawQuery = query.Encode()
++		rawQuery = "limit=" + strconv.Itoa(o.limitParam.Limit)
+ 	}
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, rawQuery, "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	reactions := []Reaction{}
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reactions); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		reactions, err = decodeReactionsBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateSlice(req, reactions); err != nil {
++		if err := ValidateSlice(reqStub, reactions); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -78,41 +67,34 @@ func (c *Client) PostReaction(ctx context.Context, livestreamID int64, streamerN
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(int64(len(r.EmojiName) + 32))
++	*bp = appendPostReactionJSON((*bp)[:0], r.EmojiName)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/reaction", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodPost, urlPath, bytes.NewReader(payload))
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/reaction"
+ 
+-	resp, err := sendRequest(ctx, c.themeAgent, req)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodPost, urlPath, "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+-	reaction := &Reaction{}
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reaction); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	var reaction *Reaction
++	if statusCode == defaultStatusCode {
++		var err error
++		reaction, err = decodeReactionBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, reaction); err != nil {
++		if err := ValidateResponse(reqStub, reaction); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+diff --git a/isupipe/client_stats.go b/isupipe/client_stats.go
+index 148d08a..a96cde6 100644
+--- a/isupipe/client_stats.go
++++ b/isupipe/client_stats.go
+@@ -2,10 +2,8 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+-	"fmt"
+-	"io"
+ 	"net/http"
++	"strconv"
+ 
+ 	"github.com/isucon/isucon13/bench/internal/bencherror"
+ )
+@@ -34,32 +32,28 @@ func (c *Client) GetUserStatistics(ctx context.Context, username string, opts ..
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	urlPath := fmt.Sprintf("/api/user/%s/statistics", username)
+-	req, err := c.agent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	urlPath := "/api/user/" + username + "/statistics"
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var stats *UserStatistics
+-	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		stats, err = decodeUserStatisticsBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if err := ValidateResponse(req, stats); err != nil {
++		if err := ValidateResponse(reqStub, stats); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -73,35 +67,29 @@ func (c *Client) GetLivestreamStatistics(ctx context.Context, livestreamID int64
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	if err := c.setStreamerURL(streamerName); err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	scheme, host := c.streamerHost(streamerName)
++	urlPath := "/api/livestream/" + strconv.FormatInt(livestreamID, 10) + "/statistics"
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, scheme, host, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	urlPath := fmt.Sprintf("/api/livestream/%d/statistics", livestreamID)
+-	req, err := c.themeAgent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var stats *LivestreamStatistics
+-	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		stats, err = decodeLivestreamStatisticsBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if err := ValidateResponse(req, stats); err != nil {
++		if err := ValidateResponse(reqStub, stats); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+diff --git a/isupipe/client_top.go b/isupipe/client_top.go
+index 62be51a..6dcc8e6 100644
+--- a/isupipe/client_top.go
++++ b/isupipe/client_top.go
+@@ -2,9 +2,7 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+-	"io"
+ 	"math/rand"
+ 	"net/http"
+ 
+@@ -30,31 +28,27 @@ func (c *Client) GetTagsWithUser(ctx context.Context, streamerName string, opts
+ 		return nil, bencherror.NewInternalError(err)
+ 	}
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, "/api/tag", nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/tag", "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var tags *TagsResponse
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		tags, err = decodeTagsResponseBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if err := ValidateResponse(req, tags); err != nil {
++		if err := ValidateResponse(reqStub, tags); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -68,31 +62,27 @@ func (c *Client) GetTags(ctx context.Context, opts ...ClientOption) (*TagsRespon
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, "/api/tag", nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/tag", "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var tags *TagsResponse
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		tags, err = decodeTagsResponseBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 
+-		if err := ValidateResponse(req, tags); err != nil {
++		if err := ValidateResponse(reqStub, tags); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -121,7 +111,7 @@ func (c *Client) GetRandomLivestreamTags(ctx context.Context, n int) ([]int64, e
+ 		return nil, err
+ 	}
+ 
+-	livestreamTags := []int64{}
++	livestreamTags := make([]int64, 0, len(tags))
+ 	for _, tag := range tags {
+ 		livestreamTags = append(livestreamTags, tag.ID)
+ 	}
+@@ -135,7 +125,7 @@ func (c *Client) GetRandomSearchTags(ctx context.Context, n int) ([]string, erro
+ 		return nil, err
+ 	}
+ 
+-	searchTags := []string{}
++	searchTags := make([]string, 0, len(tags))
+ 	for _, tag := range tags {
+ 		searchTags = append(searchTags, tag.Name)
+ 	}
+diff --git a/isupipe/client_user.go b/isupipe/client_user.go
+index 54d1267..6d62d72 100644
+--- a/isupipe/client_user.go
++++ b/isupipe/client_user.go
+@@ -1,14 +1,10 @@
+ package isupipe
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+-	"io"
+ 	"net/http"
+ 
+-	"github.com/isucon/isucandar/agent"
+ 	"github.com/isucon/isucon13/bench/internal/bencherror"
+ )
+ 
+@@ -56,27 +52,24 @@ func (c *Client) GetStreamerTheme(ctx context.Context, streamer *User, opts ...C
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	endpoint := fmt.Sprintf("/api/user/%s/theme", streamer.Name)
+-	req, err := c.agent.NewRequest(http.MethodGet, endpoint, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	endpoint := "/api/user/" + streamer.Name + "/theme"
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, endpoint, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var theme *Theme
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&theme); err != nil {
++	if statusCode == defaultStatusCode {
++		var err error
++		theme, err = decodeThemeBytes(respBytes)
++		if err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -90,39 +83,28 @@ func (c *Client) GetIcon(ctx context.Context, username string, opts ...ClientOpt
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	endpoint := fmt.Sprintf("/api/user/%s/icon", username)
+-	req, err := c.assetAgent.NewRequest(http.MethodGet, endpoint, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	endpoint := "/api/user/" + username + "/icon"
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, endpoint, "", "", o.eTag, nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	if o.eTag != "" {
+-		req.Header.Set("If-None-Match", `"`+o.eTag+`"`)
+-	}
+-
+-	resp, err := sendRequest(ctx, c.assetAgent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != http.StatusNotModified && resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != http.StatusNotModified && statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var imageBytes []byte
+-	switch resp.StatusCode {
++	switch statusCode {
+ 	case http.StatusNotModified:
+ 		if o.eTag == "" {
+ 			return nil, bencherror.NewInternalError(fmt.Errorf("If-None-Matchを指定していないのに304が返却されました"))
+ 		}
+ 	case defaultStatusCode:
+-		imageBytes, err = io.ReadAll(resp.Body)
+-		if err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
+-		}
++		imageBytes = make([]byte, len(respBytes))
++		copy(imageBytes, respBytes)
+ 	}
+ 
+ 	return imageBytes, nil
+@@ -141,37 +123,31 @@ func (c *Client) PostIcon(ctx context.Context, r *PostIconRequest, opts ...Clien
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(int64(len(r.Image)*4/3 + 32))
++	*bp = appendPostIconJSON((*bp)[:0], r.Image)
+ 
+-	endpoint := "/api/icon"
+-	req, err := c.agent.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodPost, "/api/icon", "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var iconResp *PostIconResponse
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&iconResp); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		iconResp, err = decodePostIconResponseBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, iconResp); err != nil {
++		if err := ValidateResponse(reqStub, iconResp); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -185,32 +161,28 @@ func (c *Client) GetUser(ctx context.Context, username string, opts ...ClientOpt
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	urlPath := fmt.Sprintf("/api/user/%s", username)
+-	req, err := c.agent.NewRequest(http.MethodGet, urlPath, nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	urlPath := "/api/user/" + username
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, urlPath, "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var user *User
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		user, err = decodeUserBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, user); err != nil {
++		if err := ValidateResponse(reqStub, user); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -224,31 +196,27 @@ func (c *Client) GetMe(ctx context.Context, opts ...ClientOption) (*User, error)
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	req, err := c.agent.NewRequest(http.MethodGet, "/api/user/me", nil)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodGet, "/api/user/me", "", "", "", nil)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var user *User
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		user, err = decodeUserBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, user); err != nil {
++		if err := ValidateResponse(reqStub, user); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -262,38 +230,31 @@ func (c *Client) Register(ctx context.Context, r *RegisterRequest, opts ...Clien
+ 		o                 = newClientOptions(defaultStatusCode, opts...)
+ 	)
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(256)
++	*bp = appendRegisterJSON((*bp)[:0], r)
+ 
+-	req, err := c.agent.NewRequest(http.MethodPost, "/api/register", bytes.NewReader(payload))
+-	if err != nil {
+-		return nil, bencherror.NewInternalError(err)
++	statusCode, respBP, respBytes, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodPost, "/api/register", "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+-		// sendRequestはWrapErrorを行っているのでそのままreturn
+ 		return nil, err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return nil, bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return nil, bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	var user *User
+-	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
+-			return nil, bencherror.NewHttpResponseError(err, req)
++	if statusCode == defaultStatusCode {
++		var err error
++		user, err = decodeUserBytes(respBytes)
++		if err != nil {
++			return nil, bencherror.NewHttpResponseError(err, reqStub)
+ 		}
+ 
+-		if err := ValidateResponse(req, user); err != nil {
++		if err := ValidateResponse(reqStub, user); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -313,43 +274,22 @@ func (c *Client) Login(ctx context.Context, r *LoginRequest, opts ...ClientOptio
+ 		return bencherror.NewInternalError(fmt.Errorf("同一クライアントに対して複数回ログインが試行されました"))
+ 	}
+ 
+-	payload, err := json.Marshal(r)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
++	bp := getBodyBuf(128)
++	*bp = appendLoginJSON((*bp)[:0], r)
+ 
+-	req, err := c.agent.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(payload))
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
++	statusCode, respBP, _, reqStub, err := c.fastHTTP.do(ctx, c.baseScheme, c.baseHost, http.MethodPost, "/api/login", "", "application/json;charset=utf-8", "", *bp)
++	putBodyBuf(bp)
++	if respBP != nil {
++		defer putBodyBuf(respBP)
+ 	}
+-	req.Header.Add("Content-Type", "application/json;charset=utf-8")
+-
+-	resp, err := sendRequest(ctx, c.agent, req)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() {
+-		io.Copy(io.Discard, resp.Body)
+-		resp.Body.Close()
+-	}()
+ 
+-	if resp.StatusCode != o.wantStatusCode {
+-		return bencherror.NewHttpStatusError(req, o.wantStatusCode, resp.StatusCode)
++	if statusCode != o.wantStatusCode {
++		return bencherror.NewHttpStatusError(reqStub, o.wantStatusCode, statusCode)
+ 	}
+ 
+ 	c.username = r.Username
+-
+-	// FIXME: appendに何も入れてない。原因調査
+-	c.themeOptions = append(c.themeOptions)
+-	c.themeAgent, err = agent.NewAgent(c.themeOptions...)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-
+-	c.assetAgent, err = agent.NewAgent(c.assetOptions...)
+-	if err != nil {
+-		return bencherror.NewInternalError(err)
+-	}
+-
+ 	return nil
+ }
+diff --git a/isupipe/fast_http1.go b/isupipe/fast_http1.go
+new file mode 100644
+index 0000000..38832d5
+--- /dev/null
++++ b/isupipe/fast_http1.go
+@@ -0,0 +1,794 @@
++package isupipe
++
++import (
++	"bufio"
++	"bytes"
++	"compress/flate"
++	"compress/gzip"
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/dsnet/compress/brotli"
++	"github.com/isucon/isucon13/bench/internal/bencherror"
++	"github.com/isucon/isucon13/bench/internal/config"
++	"github.com/isucon/isucon13/bench/internal/resolver"
++)
++
++var (
++	fastReaderPool = sync.Pool{
++		New: func() any {
++			return bufio.NewReaderSize(nil, 16384)
++		},
++	}
++	gzipReaderPool = sync.Pool{}
++)
++
++type fastHTTP1Conn struct {
++	conn     net.Conn
++	br       *bufio.Reader
++	lastUsed time.Time
++	deadline time.Time
++}
++
++func (fc *fastHTTP1Conn) close() {
++	if fc.conn != nil {
++		fc.conn.Close()
++		fc.conn = nil
++	}
++	if fc.br != nil {
++		fc.br.Reset(nil)
++		fastReaderPool.Put(fc.br)
++		fc.br = nil
++	}
++}
++
++type fastCookie struct {
++	name     string
++	value    string
++	domain   string // lowercased, no leading dot
++	path     string
++	hostOnly bool
++}
++
++type fastHTTP1Client struct {
++	dnsResolver   *resolver.DNSResolver
++	timeout       time.Duration
++	idleTimeout   time.Duration
++	userAgent     string
++	defaultAccept string
++
++	connsMu sync.Mutex
++	conns   map[string]*fastHTTP1Conn
++	cookies []fastCookie
++	reqBuf  []byte
++
++	// Reusable request stub for error / validation reporting (never retained by callers)
++	reqStub http.Request
++	urlStub url.URL
++}
++
++var (
++	allFastClientsMu sync.Mutex
++	allFastClients   []*fastHTTP1Client
++	reaperOnce       sync.Once
++)
++
++func startFastConnReaper() {
++	go func() {
++		t := time.NewTicker(1 * time.Second)
++		for now := range t.C {
++			allFastClientsMu.Lock()
++			clients := allFastClients
++			allFastClientsMu.Unlock()
++			for _, cl := range clients {
++				cl.reapIdle(now)
++			}
++		}
++	}()
++}
++
++func (c *fastHTTP1Client) reapIdle(now time.Time) {
++	if c.idleTimeout <= 0 {
++		return
++	}
++	c.connsMu.Lock()
++	for k, fc := range c.conns {
++		if now.Sub(fc.lastUsed) > c.idleTimeout {
++			fc.close()
++			delete(c.conns, k)
++		}
++	}
++	c.connsMu.Unlock()
++}
++
++func newFastHTTP1Client(dnsResolver *resolver.DNSResolver, timeout, idleTimeout time.Duration, ua, accept string) *fastHTTP1Client {
++	c := &fastHTTP1Client{
++		dnsResolver:   dnsResolver,
++		timeout:       timeout,
++		idleTimeout:   idleTimeout,
++		userAgent:     ua,
++		defaultAccept: accept,
++		conns:         make(map[string]*fastHTTP1Conn, 8),
++		reqBuf:        make([]byte, 0, 1024),
++	}
++	c.reqStub.URL = &c.urlStub
++	if idleTimeout > 0 {
++		reaperOnce.Do(startFastConnReaper)
++		allFastClientsMu.Lock()
++		allFastClients = append(allFastClients, c)
++		allFastClientsMu.Unlock()
++	}
++	return c
++}
++
++func (c *fastHTTP1Client) makeReqStub(scheme, hostPort, method, urlPath, rawQuery string) *http.Request {
++	c.urlStub = url.URL{
++		Scheme:   scheme,
++		Host:     hostPort,
++		Path:     urlPath,
++		RawQuery: rawQuery,
++	}
++	c.reqStub.Method = method
++	c.reqStub.Host = hostPort
++	return &c.reqStub
++}
++
++func hostWithoutPort(hostPort string) string {
++	if idx := strings.LastIndexByte(hostPort, ':'); idx >= 0 {
++		return hostPort[:idx]
++	}
++	return hostPort
++}
++
++func defaultPort(scheme string) string {
++	if scheme == "https" {
++		return "443"
++	}
++	return "80"
++}
++
++func normalizeHostPort(scheme, host string) (hostPort, hostOnly, hostHeader string) {
++	if idx := strings.LastIndexByte(host, ':'); idx >= 0 {
++		hostOnly = host[:idx]
++		port := host[idx+1:]
++		hostPort = host
++		if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
++			hostHeader = hostOnly
++		} else {
++			hostHeader = host
++		}
++		return
++	}
++	hostOnly = host
++	hostHeader = host
++	hostPort = host + ":" + defaultPort(scheme)
++	return
++}
++
++func (c *fastHTTP1Client) storeSetCookie(reqHost, raw string) {
++	parts := strings.Split(raw, ";")
++	if len(parts) == 0 {
++		return
++	}
++	nv := strings.TrimSpace(parts[0])
++	eq := strings.IndexByte(nv, '=')
++	if eq <= 0 {
++		return
++	}
++	name := strings.TrimSpace(nv[:eq])
++	val := strings.TrimSpace(nv[eq+1:])
++	domain := strings.ToLower(reqHost)
++	hostOnly := true
++	path := "/"
++	deleteCookie := false
++
++	for _, attr := range parts[1:] {
++		attr = strings.TrimSpace(attr)
++		if attr == "" {
++			continue
++		}
++		k, v, hasEq := strings.Cut(attr, "=")
++		k = strings.ToLower(strings.TrimSpace(k))
++		v = strings.TrimSpace(v)
++		switch k {
++		case "domain":
++			if hasEq && v != "" {
++				d := strings.ToLower(strings.TrimPrefix(v, "."))
++				domain = d
++				hostOnly = false
++			}
++		case "path":
++			if hasEq && v != "" {
++				path = v
++			}
++		case "max-age":
++			if hasEq {
++				if secs, err := strconv.Atoi(v); err == nil && secs <= 0 {
++					deleteCookie = true
++				}
++			}
++		}
++	}
++
++	for i := range c.cookies {
++		if c.cookies[i].name == name && c.cookies[i].domain == domain && c.cookies[i].path == path {
++			if deleteCookie {
++				c.cookies = append(c.cookies[:i], c.cookies[i+1:]...)
++			} else {
++				c.cookies[i].value = val
++				c.cookies[i].hostOnly = hostOnly
++			}
++			return
++		}
++	}
++	if !deleteCookie {
++		c.cookies = append(c.cookies, fastCookie{
++			name:     name,
++			value:    val,
++			domain:   domain,
++			path:     path,
++			hostOnly: hostOnly,
++		})
++	}
++}
++
++func cookieDomainMatch(host, domain string, hostOnly bool) bool {
++	if host == domain {
++		return true
++	}
++	if hostOnly {
++		return false
++	}
++	return len(host) > len(domain) && host[len(host)-len(domain)-1] == '.' && strings.HasSuffix(host, domain)
++}
++
++func (c *fastHTTP1Client) appendCookies(dst []byte, hostOnly, urlPath string) []byte {
++	if len(c.cookies) == 0 {
++		return dst
++	}
++	hostLower := strings.ToLower(hostOnly)
++	wrote := false
++	for i := range c.cookies {
++		ck := &c.cookies[i]
++		if !cookieDomainMatch(hostLower, ck.domain, ck.hostOnly) {
++			continue
++		}
++		if ck.path != "/" && !strings.HasPrefix(urlPath, ck.path) {
++			continue
++		}
++		if !wrote {
++			dst = append(dst, "Cookie: "...)
++			wrote = true
++		} else {
++			dst = append(dst, "; "...)
++		}
++		dst = append(dst, ck.name...)
++		dst = append(dst, '=')
++		dst = append(dst, ck.value...)
++	}
++	if wrote {
++		dst = append(dst, "\r\n"...)
++	}
++	return dst
++}
++
++func (c *fastHTTP1Client) getConn(ctx context.Context, scheme, hostPort, hostOnly string, dl time.Time) (*fastHTTP1Conn, bool, error) {
++	now := time.Now()
++	c.connsMu.Lock()
++	if fc, ok := c.conns[hostPort]; ok {
++		delete(c.conns, hostPort)
++		c.connsMu.Unlock()
++		if c.idleTimeout <= 0 || now.Sub(fc.lastUsed) <= c.idleTimeout {
++			return fc, true, nil
++		}
++		fc.close()
++	} else {
++		// Evict expired connections if map gets large (matches MaxIdleConns ~100)
++		if len(c.conns) >= 64 {
++			for k, fc := range c.conns {
++				if c.idleTimeout > 0 && now.Sub(fc.lastUsed) > c.idleTimeout {
++					fc.close()
++					delete(c.conns, k)
++				}
++			}
++			if len(c.conns) >= 100 {
++				for k, fc := range c.conns {
++					fc.close()
++					delete(c.conns, k)
++					if len(c.conns) < 80 {
++						break
++					}
++				}
++			}
++		}
++		c.connsMu.Unlock()
++	}
++
++	dialCtx := ctx
++	var cancel context.CancelFunc
++	if _, hasDL := ctx.Deadline(); !hasDL || dl.Before(func() time.Time { t, _ := ctx.Deadline(); return t }()) {
++		dialCtx, cancel = context.WithDeadline(ctx, dl)
++		defer cancel()
++	}
++
++	rawConn, err := c.dnsResolver.DialContext(dialCtx, "tcp", hostPort)
++	if err != nil {
++		return nil, false, err
++	}
++	if tc, ok := rawConn.(*net.TCPConn); ok {
++		_ = tc.SetReadBuffer(524288)
++		_ = tc.SetWriteBuffer(524288)
++	}
++
++	var conn net.Conn = rawConn
++	if scheme == "https" {
++		tconn := tls.Client(rawConn, &tls.Config{
++			ServerName:         hostOnly,
++			InsecureSkipVerify: config.InsecureSkipVerify,
++		})
++		_ = tconn.SetDeadline(dl)
++		if err := tconn.HandshakeContext(dialCtx); err != nil {
++			rawConn.Close()
++			return nil, false, err
++		}
++		conn = tconn
++	}
++
++	br := fastReaderPool.Get().(*bufio.Reader)
++	br.Reset(conn)
++	return &fastHTTP1Conn{
++		conn:     conn,
++		br:       br,
++		lastUsed: now,
++		deadline: dl,
++	}, false, nil
++}
++
++func (c *fastHTTP1Client) putConn(hostPort string, fc *fastHTTP1Conn) {
++	fc.lastUsed = time.Now()
++	c.connsMu.Lock()
++	if old, ok := c.conns[hostPort]; ok {
++		old.close()
++	}
++	c.conns[hostPort] = fc
++	c.connsMu.Unlock()
++}
++
++func asciiEqualFold(a []byte, b string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := 0; i < len(a); i++ {
++		ca := a[i]
++		if ca >= 'A' && ca <= 'Z' {
++			ca += 'a' - 'A'
++		}
++		cb := b[i]
++		if cb >= 'A' && cb <= 'Z' {
++			cb += 'a' - 'A'
++		}
++		if ca != cb {
++			return false
++		}
++	}
++	return true
++}
++
++func trimASCII(b []byte) []byte {
++	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
++		b = b[1:]
++	}
++	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t' || b[len(b)-1] == '\r' || b[len(b)-1] == '\n') {
++		b = b[:len(b)-1]
++	}
++	return b
++}
++
++func parseNonNegInt(b []byte) (int64, bool) {
++	if len(b) == 0 {
++		return 0, false
++	}
++	var v int64
++	for _, ch := range b {
++		if ch < '0' || ch > '9' {
++			return 0, false
++		}
++		v = v*10 + int64(ch-'0')
++	}
++	return v, true
++}
++
++func readLineBytes(br *bufio.Reader) ([]byte, error) {
++	line, err := br.ReadSlice('\n')
++	if err == nil {
++		return line, nil
++	}
++	if err != bufio.ErrBufferFull {
++		return nil, err
++	}
++	full := append([]byte(nil), line...)
++	for err == bufio.ErrBufferFull {
++		line, err = br.ReadSlice('\n')
++		full = append(full, line...)
++	}
++	if err != nil {
++		return nil, err
++	}
++	return full, nil
++}
++
++func readChunkedBody(br *bufio.Reader) (*[]byte, []byte, error) {
++	bp := getBodyBuf(4096)
++	b := *bp
++	for {
++		line, err := readLineBytes(br)
++		if err != nil {
++			*bp = b
++			putBodyBuf(bp)
++			return nil, nil, err
++		}
++		line = trimASCII(line)
++		if semi := bytes.IndexByte(line, ';'); semi >= 0 {
++			line = trimASCII(line[:semi])
++		}
++		sz, err := strconv.ParseInt(string(line), 16, 64)
++		if err != nil || sz < 0 {
++			*bp = b
++			putBodyBuf(bp)
++			return nil, nil, fmt.Errorf("invalid chunk size")
++		}
++		if sz == 0 {
++			// Consume trailer lines until empty line
++			for {
++				tl, err := readLineBytes(br)
++				if err != nil {
++					*bp = b
++					putBodyBuf(bp)
++					return nil, nil, err
++				}
++				if len(tl) == 2 && tl[0] == '\r' && tl[1] == '\n' || len(tl) == 1 && tl[0] == '\n' {
++					break
++				}
++			}
++			*bp = b
++			return bp, b, nil
++		}
++		need := len(b) + int(sz)
++		if cap(b) < need {
++			newCap := cap(b) * 2
++			if newCap < need {
++				newCap = need
++			}
++			nb := make([]byte, len(b), newCap)
++			copy(nb, b)
++			b = nb
++		}
++		start := len(b)
++		b = b[:need]
++		if _, err := io.ReadFull(br, b[start:need]); err != nil {
++			*bp = b
++			putBodyBuf(bp)
++			return nil, nil, err
++		}
++		// Consume trailing \r\n
++		crlf, err := readLineBytes(br)
++		if err != nil || len(crlf) > 2 {
++			*bp = b
++			putBodyBuf(bp)
++			return nil, nil, fmt.Errorf("invalid chunk terminator")
++		}
++	}
++}
++
++func decompressBytes(encoding string, inBP *[]byte, in []byte) (*[]byte, []byte, error) {
++	if encoding == "" {
++		return inBP, in, nil
++	}
++	curBP := inBP
++	cur := in
++	encodings := strings.Split(encoding, ",")
++	for i := len(encodings) - 1; i >= 0; i-- {
++		enc := strings.TrimSpace(encodings[i])
++		switch enc {
++		case "identity", "":
++			continue
++		case "gzip":
++			var zr *gzip.Reader
++			var err error
++			if v := gzipReaderPool.Get(); v != nil {
++				zr = v.(*gzip.Reader)
++				err = zr.Reset(bytes.NewReader(cur))
++			} else {
++				zr, err = gzip.NewReader(bytes.NewReader(cur))
++			}
++			if err != nil {
++				if zr != nil {
++					gzipReaderPool.Put(zr)
++				}
++				putBodyBuf(curBP)
++				return nil, nil, err
++			}
++			outBP, out, err := readAllPooled(zr, int64(len(cur)*4))
++			_ = zr.Close()
++			gzipReaderPool.Put(zr)
++			putBodyBuf(curBP)
++			if err != nil {
++				putBodyBuf(outBP)
++				return nil, nil, err
++			}
++			curBP, cur = outBP, out
++		case "deflate":
++			fr := flate.NewReader(bytes.NewReader(cur))
++			outBP, out, err := readAllPooled(fr, int64(len(cur)*4))
++			_ = fr.Close()
++			putBodyBuf(curBP)
++			if err != nil {
++				putBodyBuf(outBP)
++				return nil, nil, err
++			}
++			curBP, cur = outBP, out
++		case "br":
++			br, err := brotli.NewReader(bytes.NewReader(cur), &brotli.ReaderConfig{})
++			if err != nil {
++				putBodyBuf(curBP)
++				return nil, nil, err
++			}
++			outBP, out, err := readAllPooled(br, int64(len(cur)*4))
++			putBodyBuf(curBP)
++			if err != nil {
++				putBodyBuf(outBP)
++				return nil, nil, err
++			}
++			curBP, cur = outBP, out
++		default:
++			putBodyBuf(curBP)
++			return nil, nil, fmt.Errorf("unknown content encoding: %s", enc)
++		}
++	}
++	return curBP, cur, nil
++}
++
++func (c *fastHTTP1Client) wrapNetError(ctx context.Context, method, urlPath string, err error) error {
++	if ctx.Err() != nil {
++		return ErrCancelRequest
++	}
++	if ctxDL, ok := ctx.Deadline(); ok && !time.Now().Before(ctxDL) {
++		return ErrCancelRequest
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return ErrCancelRequest
++	}
++	var netErr net.Error
++	if errors.As(err, &netErr) {
++		if netErr.Timeout() {
++			return bencherror.NewTimeoutError(err, "%s %s", method, urlPath)
++		}
++		return fmt.Errorf("%s: %w", netErr.Error(), ErrCancelRequest)
++	}
++	return bencherror.NewApplicationError(err, "%s %s に対するリクエストが失敗しました", method, urlPath)
++}
++
++func (c *fastHTTP1Client) do(
++	ctx context.Context,
++	scheme, rawHost, method, urlPath, rawQuery, contentType, ifNoneMatch string,
++	reqBody []byte,
++) (statusCode int, respBP *[]byte, respBytes []byte, reqStub *http.Request, err error) {
++	if ctx.Err() != nil {
++		return 0, nil, nil, nil, ErrCancelRequest
++	}
++
++	hostPort, hostOnly, hostHeader := normalizeHostPort(scheme, rawHost)
++	reqStub = c.makeReqStub(scheme, rawHost, method, urlPath, rawQuery)
++
++	now := time.Now()
++	dl := now.Add(c.timeout)
++	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
++		dl = ctxDL
++	}
++
++	// Build wire HTTP/1.1 request in reusable buffer
++	buf := c.reqBuf[:0]
++	buf = append(buf, method...)
++	buf = append(buf, ' ')
++	buf = append(buf, urlPath...)
++	if rawQuery != "" {
++		buf = append(buf, '?')
++		buf = append(buf, rawQuery...)
++	}
++	buf = append(buf, " HTTP/1.1\r\nHost: "...)
++	buf = append(buf, hostHeader...)
++	buf = append(buf, "\r\nUser-Agent: "...)
++	buf = append(buf, c.userAgent...)
++	buf = append(buf, "\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: keep-alive\r\nAccept: "...)
++	buf = append(buf, c.defaultAccept...)
++	buf = append(buf, "\r\n"...)
++	if contentType != "" {
++		buf = append(buf, "Content-Type: "...)
++		buf = append(buf, contentType...)
++		buf = append(buf, "\r\n"...)
++	}
++	if ifNoneMatch != "" {
++		buf = append(buf, "If-None-Match: \""...)
++		buf = append(buf, ifNoneMatch...)
++		buf = append(buf, "\"\r\n"...)
++	}
++	if len(reqBody) > 0 {
++		buf = append(buf, "Content-Length: "...)
++		buf = strconv.AppendInt(buf, int64(len(reqBody)), 10)
++		buf = append(buf, "\r\n"...)
++	} else if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
++		buf = append(buf, "Content-Length: 0\r\n"...)
++	}
++	buf = c.appendCookies(buf, hostOnly, urlPath)
++	buf = append(buf, "\r\n"...)
++	inlineBody := len(reqBody) > 0 && len(reqBody) <= 4096
++	if inlineBody {
++		buf = append(buf, reqBody...)
++	}
++	c.reqBuf = buf
++
++	for attempt := 0; attempt < 2; attempt++ {
++		fc, reused, derr := c.getConn(ctx, scheme, hostPort, hostOnly, dl)
++		if derr != nil {
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, derr)
++		}
++
++		diff := dl.Sub(fc.deadline)
++		if diff < 0 || diff > 250*time.Millisecond {
++			_ = fc.conn.SetDeadline(dl)
++			fc.deadline = dl
++		}
++		_, werr := fc.conn.Write(buf)
++		if werr == nil && len(reqBody) > 0 && !inlineBody {
++			_, werr = fc.conn.Write(reqBody)
++		}
++		if werr != nil {
++			fc.close()
++			if reused && attempt == 0 && ctx.Err() == nil {
++				continue
++			}
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, werr)
++		}
++
++		// Read status line: HTTP/1.1 200 OK\r\n
++		statusLine, rerr := readLineBytes(fc.br)
++		if rerr != nil {
++			fc.close()
++			if reused && attempt == 0 && ctx.Err() == nil {
++				continue
++			}
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, rerr)
++		}
++		if len(statusLine) < 12 || !bytes.HasPrefix(statusLine, []byte("HTTP/1.")) {
++			fc.close()
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, fmt.Errorf("malformed HTTP status line"))
++		}
++		sp := bytes.IndexByte(statusLine, ' ')
++		if sp < 0 || sp+4 > len(statusLine) {
++			fc.close()
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, fmt.Errorf("malformed HTTP status code"))
++		}
++		sc, ok := parseNonNegInt(statusLine[sp+1 : sp+4])
++		if !ok {
++			fc.close()
++			return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, fmt.Errorf("invalid HTTP status code"))
++		}
++		statusCode = int(sc)
++
++		// Read headers
++		var contentLen int64 = -1
++		chunked := false
++		connClose := statusLine[7] == '0'
++		contentEnc := ""
++		for {
++			line, herr := readLineBytes(fc.br)
++			if herr != nil {
++				fc.close()
++				return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, herr)
++			}
++			if (len(line) == 2 && line[0] == '\r' && line[1] == '\n') || (len(line) == 1 && line[0] == '\n') {
++				break
++			}
++			colon := bytes.IndexByte(line, ':')
++			if colon <= 0 {
++				continue
++			}
++			k := line[:colon]
++			v := trimASCII(line[colon+1:])
++			switch len(k) {
++			case 10:
++				if asciiEqualFold(k, "connection") {
++					if asciiEqualFold(v, "close") {
++						connClose = true
++					} else if asciiEqualFold(v, "keep-alive") {
++						connClose = false
++					}
++				} else if asciiEqualFold(k, "set-cookie") {
++					c.storeSetCookie(hostOnly, string(v))
++				}
++			case 14:
++				if asciiEqualFold(k, "content-length") {
++					if cl, ok := parseNonNegInt(v); ok {
++						contentLen = cl
++					}
++				}
++			case 16:
++				if asciiEqualFold(k, "content-encoding") {
++					contentEnc = string(v)
++				}
++			case 17:
++				if asciiEqualFold(k, "transfer-encoding") {
++					if bytes.Contains(bytes.ToLower(v), []byte("chunked")) {
++						chunked = true
++					}
++				}
++			}
++		}
++
++		// Read body
++		if statusCode == http.StatusNotModified || statusCode == http.StatusNoContent || method == http.MethodHead || contentLen == 0 {
++			respBP = nil
++			respBytes = nil
++		} else if contentLen > 0 {
++			bp := getBodyBuf(contentLen)
++			if int64(cap(*bp)) < contentLen {
++				*bp = make([]byte, contentLen)
++			}
++			b := (*bp)[:contentLen]
++			if _, berr := io.ReadFull(fc.br, b); berr != nil {
++				putBodyBuf(bp)
++				fc.close()
++				return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, berr)
++			}
++			*bp = b
++			respBP = bp
++			respBytes = b
++		} else if chunked {
++			bp, b, berr := readChunkedBody(fc.br)
++			if berr != nil {
++				fc.close()
++				return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, berr)
++			}
++			respBP = bp
++			respBytes = b
++		} else {
++			connClose = true
++			bp, b, berr := readAllPooled(fc.br, 4096)
++			if berr != nil {
++				putBodyBuf(bp)
++				fc.close()
++				return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, berr)
++			}
++			respBP = bp
++			respBytes = b
++		}
++
++		if connClose {
++			fc.close()
++		} else {
++			c.putConn(hostPort, fc)
++		}
++
++		if contentEnc != "" && respBP != nil {
++			var derr error
++			respBP, respBytes, derr = decompressBytes(contentEnc, respBP, respBytes)
++			if derr != nil {
++				return 0, nil, nil, reqStub, c.wrapNetError(ctx, method, urlPath, derr)
++			}
++		}
++
++		return statusCode, respBP, respBytes, reqStub, nil
++	}
++
++	return 0, nil, nil, reqStub, ErrCancelRequest
++}
+diff --git a/isupipe/fast_json.go b/isupipe/fast_json.go
+new file mode 100644
+index 0000000..635b6da
+--- /dev/null
++++ b/isupipe/fast_json.go
+@@ -0,0 +1,2903 @@
++package isupipe
++
++import (
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"io"
++	"strconv"
++	"sync"
++	"unicode/utf16"
++	"unicode/utf8"
++	"unsafe"
++)
++
++var errJSONFallback = errors.New("fallback to encoding/json")
++
++var bodyBufPool = sync.Pool{
++	New: func() any {
++		b := make([]byte, 0, 16384)
++		return &b
++	},
++}
++
++func getBodyBuf(hint int64) *[]byte {
++	bp := bodyBufPool.Get().(*[]byte)
++	b := *bp
++	if hint > 0 && hint <= 4*1024*1024 && int64(cap(b)) < hint+1 {
++		b = make([]byte, 0, hint+1)
++		*bp = b
++	} else {
++		*bp = b[:0]
++	}
++	return bp
++}
++
++func putBodyBuf(bp *[]byte) {
++	if cap(*bp) <= 2*1024*1024 {
++		*bp = (*bp)[:0]
++		bodyBufPool.Put(bp)
++	}
++}
++
++func readAllPooled(r io.Reader, contentLength int64) (*[]byte, []byte, error) {
++	bp := getBodyBuf(contentLength)
++	b := *bp
++	for {
++		if len(b) == cap(b) {
++			newCap := cap(b) * 2
++			if newCap < 4096 {
++				newCap = 4096
++			}
++			nb := make([]byte, len(b), newCap)
++			copy(nb, b)
++			b = nb
++		}
++		n, err := r.Read(b[len(b):cap(b)])
++		b = b[:len(b)+n]
++		if err != nil {
++			*bp = b
++			if err == io.EOF {
++				return bp, b, nil
++			}
++			return bp, b, err
++		}
++	}
++}
++
++type fastJSON struct {
++	b    []byte
++	i    int
++	slab []byte
++}
++
++func newFastJSON(b []byte, withSlab bool) fastJSON {
++	var slab []byte
++	if withSlab && len(b) > 0 {
++		// Unescaped string values can never exceed len(b) bytes in total,
++		// so slab will never reallocate and every unsafe.String slice stays immutable.
++		slab = make([]byte, 0, len(b))
++	}
++	return fastJSON{b: b, slab: slab}
++}
++
++func (p *fastJSON) skipWS() {
++	b := p.b
++	i := p.i
++	n := len(b)
++	if i < n && b[i] > ' ' {
++		return
++	}
++	for i < n {
++		c := b[i]
++		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
++			i++
++			continue
++		}
++		break
++	}
++	p.i = i
++}
++
++func (p *fastJSON) expectEOF() error {
++	p.skipWS()
++	if p.i != len(p.b) {
++		return errJSONFallback
++	}
++	return nil
++}
++
++// scanPlainJSONString advances i past contiguous printable bytes (not '"' or '\\' or < 0x20)
++// using 8-byte SWAR on 64-bit CPUs.
++func scanPlainJSONString(b []byte, i int) int {
++	const (
++		lo01   = 0x0101010101010101
++		hi80   = 0x8080808080808080
++		sp20   = 0x2020202020202020
++		q22    = 0x2222222222222222
++		bs5c   = 0x5c5c5c5c5c5c5c5c
++	)
++	n := len(b)
++	for i+8 <= n {
++		w := binary.LittleEndian.Uint64(b[i:])
++		// Any byte < 0x20 (control char) or >= 0x80? Wait: UTF-8 bytes >= 0x80 have high bit set,
++		// so ((w - sp20) & ^w & hi80) is ONLY non-zero for bytes in 0x00..0x1f!
++		// Proof: for byte x in 0x80..0xff, ^x has bit 7 = 0, so (& ^w & hi80) == 0!
++		// For byte x in 0x20..0x7f, x - 0x20 has bit 7 = 0!
++		// For byte x in 0x00..0x1f, x - 0x20 borrows -> bit 7 = 1 AND ^x has bit 7 = 1!
++		hasCtrl := (w - sp20) & ^w & hi80
++		xq := w ^ q22
++		hasQuote := (xq - lo01) & ^xq & hi80
++		xb := w ^ bs5c
++		hasBackslash := (xb - lo01) & ^xb & hi80
++		if (hasCtrl | hasQuote | hasBackslash) != 0 {
++			break
++		}
++		i += 8
++	}
++	for i < n {
++		c := b[i]
++		if c == '"' || c == '\\' || c < 0x20 {
++			break
++		}
++		i++
++	}
++	return i
++}
++
++// readKey reads a JSON object key without copying into slab when unescaped.
++func (p *fastJSON) readKey() ([]byte, error) {
++	b := p.b
++	i := p.i
++	n := len(b)
++	if i >= n || b[i] != '"' {
++		return nil, errJSONFallback
++	}
++	i++
++	start := i
++	i = scanPlainJSONString(b, i)
++	if i < n && b[i] == '"' {
++		p.i = i + 1
++		return b[start:i], nil
++	}
++	return nil, errJSONFallback
++}
++
++func parseHex4(b []byte) (rune, bool) {
++	if len(b) < 4 {
++		return 0, false
++	}
++	var r rune
++	for k := 0; k < 4; k++ {
++		c := b[k]
++		r <<= 4
++		switch {
++		case c >= '0' && c <= '9':
++			r |= rune(c - '0')
++		case c >= 'a' && c <= 'f':
++			r |= rune(c-'a') + 10
++		case c >= 'A' && c <= 'F':
++			r |= rune(c-'A') + 10
++		default:
++			return 0, false
++		}
++	}
++	return r, true
++}
++
++func (p *fastJSON) readString() (string, error) {
++	b := p.b
++	i := p.i
++	n := len(b)
++	if i >= n || b[i] != '"' {
++		return "", errJSONFallback
++	}
++	i++
++	start := i
++	i = scanPlainJSONString(b, i)
++	if i >= n {
++		return "", errJSONFallback
++	}
++	c := b[i]
++	if c == '"' {
++		p.i = i + 1
++		if start == i {
++			return "", nil
++		}
++		off := len(p.slab)
++		p.slab = append(p.slab, b[start:i]...)
++		return unsafe.String(&p.slab[off], i-start), nil
++	}
++	if c == '\\' {
++		return p.readEscapedString(start, i)
++	}
++	return "", errJSONFallback
++}
++
++func (p *fastJSON) readEscapedString(start, escPos int) (string, error) {
++	b := p.b
++	n := len(b)
++	off := len(p.slab)
++	p.slab = append(p.slab, b[start:escPos]...)
++	i := escPos
++	for i < n {
++		c := b[i]
++		if c == '"' {
++			p.i = i + 1
++			end := len(p.slab)
++			if end == off {
++				return "", nil
++			}
++			return unsafe.String(&p.slab[off], end-off), nil
++		}
++		if c < 0x20 {
++			return "", errJSONFallback
++		}
++		if c == '\\' {
++			i++
++			if i >= n {
++				return "", errJSONFallback
++			}
++			switch b[i] {
++			case '"', '\\', '/':
++				p.slab = append(p.slab, b[i])
++				i++
++			case 'b':
++				p.slab = append(p.slab, '\b')
++				i++
++			case 'f':
++				p.slab = append(p.slab, '\f')
++				i++
++			case 'n':
++				p.slab = append(p.slab, '\n')
++				i++
++			case 'r':
++				p.slab = append(p.slab, '\r')
++				i++
++			case 't':
++				p.slab = append(p.slab, '\t')
++				i++
++			case 'u':
++				i++
++				if i+4 > n {
++					return "", errJSONFallback
++				}
++				r1, ok := parseHex4(b[i : i+4])
++				if !ok {
++					return "", errJSONFallback
++				}
++				i += 4
++				if utf16.IsSurrogate(r1) {
++					if i+6 <= n && b[i] == '\\' && b[i+1] == 'u' {
++						r2, ok2 := parseHex4(b[i+2 : i+6])
++						if !ok2 {
++							return "", errJSONFallback
++						}
++						dec := utf16.DecodeRune(r1, r2)
++						if dec != utf8.RuneError {
++							i += 6
++							p.slab = utf8.AppendRune(p.slab, dec)
++							continue
++						}
++					}
++					p.slab = utf8.AppendRune(p.slab, utf8.RuneError)
++					continue
++				}
++				p.slab = utf8.AppendRune(p.slab, r1)
++			default:
++				return "", errJSONFallback
++			}
++			continue
++		}
++		// Copy contiguous non-escaped run in one slice append using 8-byte SWAR
++		runStart := i
++		i = scanPlainJSONString(b, i)
++		p.slab = append(p.slab, b[runStart:i]...)
++	}
++	return "", errJSONFallback
++}
++
++// skipString validates and skips a JSON string without copying into slab.
++func (p *fastJSON) skipString() error {
++	b := p.b
++	i := p.i
++	n := len(b)
++	if i >= n || b[i] != '"' {
++		return errJSONFallback
++	}
++	i++
++	for i < n {
++		c := b[i]
++		if c == '"' {
++			p.i = i + 1
++			return nil
++		}
++		if c == '\\' {
++			i++
++			if i >= n {
++				return errJSONFallback
++			}
++			switch b[i] {
++			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
++				i++
++			case 'u':
++				i++
++				if i+4 > n {
++					return errJSONFallback
++				}
++				if _, ok := parseHex4(b[i : i+4]); !ok {
++					return errJSONFallback
++				}
++				i += 4
++			default:
++				return errJSONFallback
++			}
++			continue
++		}
++		if c < 0x20 {
++			return errJSONFallback
++		}
++		i++
++	}
++	return errJSONFallback
++}
++
++func (p *fastJSON) readInt64() (int64, error) {
++	b := p.b
++	i := p.i
++	n := len(b)
++	if i >= n {
++		return 0, errJSONFallback
++	}
++	neg := false
++	if b[i] == '-' {
++		neg = true
++		i++
++		if i >= n {
++			return 0, errJSONFallback
++		}
++	}
++	c := b[i]
++	if c < '0' || c > '9' {
++		return 0, errJSONFallback
++	}
++	if c == '0' {
++		i++
++		if i < n {
++			next := b[i]
++			if (next >= '0' && next <= '9') || next == '.' || next == 'e' || next == 'E' {
++				return 0, errJSONFallback
++			}
++		}
++		p.i = i
++		return 0, nil
++	}
++	var val uint64
++	for i < n {
++		c = b[i]
++		if c < '0' || c > '9' {
++			if c == '.' || c == 'e' || c == 'E' {
++				return 0, errJSONFallback
++			}
++			break
++		}
++		if val > 922337203685477580 {
++			return 0, errJSONFallback
++		}
++		val = val*10 + uint64(c-'0')
++		i++
++	}
++	p.i = i
++	if neg {
++		if val > 1<<63 {
++			return 0, errJSONFallback
++		}
++		return -int64(val), nil
++	}
++	if val >= 1<<63 {
++		return 0, errJSONFallback
++	}
++	return int64(val), nil
++}
++
++func (p *fastJSON) readBool() (bool, error) {
++	b := p.b
++	i := p.i
++	if i+4 <= len(b) && b[i] == 't' && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
++		p.i = i + 4
++		return true, nil
++	}
++	if i+5 <= len(b) && b[i] == 'f' && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
++		p.i = i + 5
++		return false, nil
++	}
++	return false, errJSONFallback
++}
++
++func (p *fastJSON) skipNull() bool {
++	b := p.b
++	i := p.i
++	if i+4 <= len(b) && b[i] == 'n' && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
++		p.i = i + 4
++		return true
++	}
++	return false
++}
++
++func (p *fastJSON) skipValue() error {
++	p.skipWS()
++	if p.i >= len(p.b) {
++		return errJSONFallback
++	}
++	switch p.b[p.i] {
++	case '"':
++		return p.skipString()
++	case '{':
++		p.i++
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		for {
++			p.skipWS()
++			if err := p.skipString(); err != nil {
++				return err
++			}
++			p.skipWS()
++			if p.i >= len(p.b) || p.b[p.i] != ':' {
++				return errJSONFallback
++			}
++			p.i++
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++			p.skipWS()
++			if p.i >= len(p.b) {
++				return errJSONFallback
++			}
++			if p.b[p.i] == ',' {
++				p.i++
++				continue
++			}
++			if p.b[p.i] == '}' {
++				p.i++
++				return nil
++			}
++			return errJSONFallback
++		}
++	case '[':
++		p.i++
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == ']' {
++			p.i++
++			return nil
++		}
++		for {
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++			p.skipWS()
++			if p.i >= len(p.b) {
++				return errJSONFallback
++			}
++			if p.b[p.i] == ',' {
++				p.i++
++				continue
++			}
++			if p.b[p.i] == ']' {
++				p.i++
++				return nil
++			}
++			return errJSONFallback
++		}
++	case 't', 'f':
++		_, err := p.readBool()
++		return err
++	case 'n':
++		if p.skipNull() {
++			return nil
++		}
++		return errJSONFallback
++	default:
++		_, err := p.readInt64()
++		return err
++	}
++}
++
++func (p *fastJSON) parseTheme(out *Theme) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		if string(key) == "dark_mode" {
++			v, err := p.readBool()
++			if err != nil {
++				return err
++			}
++			out.DarkMode = v
++		} else {
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseTag(out *Tag) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "name":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Name = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseUser(out *User) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "name":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Name = v
++		case "display_name":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.DisplayName = v
++		case "description":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Description = v
++		case "theme":
++			if err := p.parseTheme(&out.Theme); err != nil {
++				return err
++			}
++		case "icon_hash":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.IconHash = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseLivestream(out *Livestream, tagSlab *[]Tag) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "owner":
++			if err := p.parseUser(&out.Owner); err != nil {
++				return err
++			}
++		case "tags":
++			if p.skipNull() {
++				out.Tags = nil
++			} else if p.i >= len(p.b) || p.b[p.i] != '[' {
++				return errJSONFallback
++			} else {
++				p.i++
++				p.skipWS()
++				if p.i < len(p.b) && p.b[p.i] == ']' {
++					p.i++
++					out.Tags = []Tag{}
++				} else if tagSlab != nil {
++					start := len(*tagSlab)
++					for {
++						var t Tag
++						if err := p.parseTag(&t); err != nil {
++							return err
++						}
++						*tagSlab = append(*tagSlab, t)
++						p.skipWS()
++						if p.i >= len(p.b) {
++							return errJSONFallback
++						}
++						if p.b[p.i] == ',' {
++							p.i++
++							continue
++						}
++						if p.b[p.i] == ']' {
++							p.i++
++							break
++						}
++						return errJSONFallback
++					}
++					end := len(*tagSlab)
++					out.Tags = (*tagSlab)[start:end:end]
++				} else {
++					tags := make([]Tag, 0, 5)
++					for {
++						var t Tag
++						if err := p.parseTag(&t); err != nil {
++							return err
++						}
++						tags = append(tags, t)
++						p.skipWS()
++						if p.i >= len(p.b) {
++							return errJSONFallback
++						}
++						if p.b[p.i] == ',' {
++							p.i++
++							continue
++						}
++						if p.b[p.i] == ']' {
++							p.i++
++							break
++						}
++						return errJSONFallback
++					}
++					out.Tags = tags
++				}
++			}
++		case "title":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Title = v
++		case "description":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Description = v
++		case "playlist_url":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.PlaylistUrl = v
++		case "thumbnail_url":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.ThumbnailUrl = v
++		case "start_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.StartAt = v
++		case "end_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.EndAt = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseLivecomment(out *Livecomment, tagSlab *[]Tag) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "user":
++			if err := p.parseUser(&out.User); err != nil {
++				return err
++			}
++		case "livestream":
++			if err := p.parseLivestream(&out.Livestream, tagSlab); err != nil {
++				return err
++			}
++		case "comment":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Comment = v
++		case "tip":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.Tip = int(v)
++		case "created_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.CreatedAt = int(v)
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parsePostLivecommentResponse(out *PostLivecommentResponse) error {
++	p.skipWS()
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "user":
++			if err := p.parseUser(&out.User); err != nil {
++				return err
++			}
++		case "livestream":
++			if err := p.parseLivestream(&out.Livestream, nil); err != nil {
++				return err
++			}
++		case "comment":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Comment = v
++		case "tip":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.Tip = v
++		case "created_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.CreatedAt = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseLivecommentReport(out *LivecommentReport, tagSlab *[]Tag) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "reporter":
++			if err := p.parseUser(&out.Reporter); err != nil {
++				return err
++			}
++		case "livecomment":
++			if err := p.parseLivecomment(&out.Livecomment, tagSlab); err != nil {
++				return err
++			}
++		case "created_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.CreatedAt = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseNGWord(out *NGWord) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "user_id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.UserID = v
++		case "livestream_id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.LivestreamID = v
++		case "word":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.Word = v
++		case "created_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.CreatedAt = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++func (p *fastJSON) parseReaction(out *Reaction, tagSlab *[]Tag) error {
++	p.skipWS()
++	if p.skipNull() {
++		return nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		return nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		switch string(key) {
++		case "id":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.ID = v
++		case "emoji_name":
++			v, err := p.readString()
++			if err != nil {
++				return err
++			}
++			out.EmojiName = v
++		case "user":
++			if err := p.parseUser(&out.User); err != nil {
++				return err
++			}
++		case "livestream":
++			if err := p.parseLivestream(&out.Livestream, tagSlab); err != nil {
++				return err
++			}
++		case "created_at":
++			v, err := p.readInt64()
++			if err != nil {
++				return err
++			}
++			out.CreatedAt = v
++		default:
++			if err := p.skipValue(); err != nil {
++				return err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			return nil
++		}
++		return errJSONFallback
++	}
++}
++
++// Top-level decoders (pooled body read + single-slab fast parse + encoding/json fallback)
++
++func decodeLivecomments(body io.Reader, contentLength int64) ([]*Livecomment, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseLivecommentsBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	out := []*Livecomment{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return out, err
++	}
++	return out, nil
++}
++
++func parseLivecommentsBytes(b []byte) ([]*Livecomment, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '[' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == ']' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return []*Livecomment{}, nil
++	}
++	est := len(b) / 900
++	if est < 4 {
++		est = 4
++	}
++	vals := make([]Livecomment, 0, est)
++	tagSlab := make([]Tag, 0, est*5)
++	for {
++		p.skipWS()
++		if p.skipNull() {
++			return nil, errJSONFallback
++		}
++		vals = append(vals, Livecomment{})
++		if err := p.parseLivecomment(&vals[len(vals)-1], &tagSlab); err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == ']' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	ptrs := make([]*Livecomment, len(vals))
++	for i := range vals {
++		ptrs[i] = &vals[i]
++	}
++	return ptrs, nil
++}
++
++func decodeReactions(body io.Reader, contentLength int64) ([]Reaction, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseReactionsBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	out := []Reaction{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func parseReactionsBytes(b []byte) ([]Reaction, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '[' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == ']' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return []Reaction{}, nil
++	}
++	est := len(b) / 900
++	if est < 4 {
++		est = 4
++	}
++	vals := make([]Reaction, 0, est)
++	tagSlab := make([]Tag, 0, est*5)
++	for {
++		vals = append(vals, Reaction{})
++		if err := p.parseReaction(&vals[len(vals)-1], &tagSlab); err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == ']' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	return vals, nil
++}
++
++func decodeLivestreams(body io.Reader, contentLength int64) ([]*Livestream, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseLivestreamsBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	var out []*Livestream
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func parseLivestreamsBytes(b []byte) ([]*Livestream, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '[' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == ']' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return []*Livestream{}, nil
++	}
++	est := len(b) / 650
++	if est < 4 {
++		est = 4
++	}
++	vals := make([]Livestream, 0, est)
++	tagSlab := make([]Tag, 0, est*5)
++	for {
++		p.skipWS()
++		if p.skipNull() {
++			return nil, errJSONFallback
++		}
++		vals = append(vals, Livestream{})
++		if err := p.parseLivestream(&vals[len(vals)-1], &tagSlab); err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == ']' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	ptrs := make([]*Livestream, len(vals))
++	for i := range vals {
++		ptrs[i] = &vals[i]
++	}
++	return ptrs, nil
++}
++
++func decodeLivecommentReports(body io.Reader, contentLength int64) ([]LivecommentReport, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseLivecommentReportsBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	out := []LivecommentReport{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return out, err
++	}
++	return out, nil
++}
++
++func parseLivecommentReportsBytes(b []byte) ([]LivecommentReport, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '[' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == ']' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return []LivecommentReport{}, nil
++	}
++	est := len(b) / 1100
++	if est < 2 {
++		est = 2
++	}
++	vals := make([]LivecommentReport, 0, est)
++	tagSlab := make([]Tag, 0, est*5)
++	for {
++		vals = append(vals, LivecommentReport{})
++		if err := p.parseLivecommentReport(&vals[len(vals)-1], &tagSlab); err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == ']' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	return vals, nil
++}
++
++func decodeNGWords(body io.Reader, contentLength int64) ([]*NGWord, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseNGWordsBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	var out []*NGWord
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func parseNGWordsBytes(b []byte) ([]*NGWord, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '[' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == ']' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return []*NGWord{}, nil
++	}
++	est := len(b) / 80
++	if est < 4 {
++		est = 4
++	}
++	vals := make([]NGWord, 0, est)
++	for {
++		p.skipWS()
++		if p.skipNull() {
++			return nil, errJSONFallback
++		}
++		vals = append(vals, NGWord{})
++		if err := p.parseNGWord(&vals[len(vals)-1]); err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == ']' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	ptrs := make([]*NGWord, len(vals))
++	for i := range vals {
++		ptrs[i] = &vals[i]
++	}
++	return ptrs, nil
++}
++
++func decodePostLivecommentResponse(body io.Reader, contentLength int64) (*PostLivecommentResponse, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &PostLivecommentResponse{}
++		if err := p.parsePostLivecommentResponse(out); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	var out *PostLivecommentResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivecommentReport(body io.Reader, contentLength int64) (*LivecommentReport, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &LivecommentReport{}
++		if err := p.parseLivecommentReport(out, nil); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	var out *LivecommentReport
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeReaction(body io.Reader, contentLength int64) (*Reaction, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Reaction{}
++		if err := p.parseReaction(out, nil); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	out := &Reaction{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivestream(body io.Reader, contentLength int64) (*Livestream, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Livestream{}
++		if err := p.parseLivestream(out, nil); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	var out *Livestream
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeUser(body io.Reader, contentLength int64) (*User, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &User{}
++		if err := p.parseUser(out); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	var out *User
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeTheme(body io.Reader, contentLength int64) (*Theme, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Theme{}
++		if err := p.parseTheme(out); err == nil {
++			if err := p.expectEOF(); err == nil {
++				return out, nil
++			}
++		}
++	}
++	var out *Theme
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeModerateResponse(body io.Reader, contentLength int64) (*ModerateResponse, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &ModerateResponse{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				if string(key) == "word_id" {
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++						break
++					}
++					out.WordID = v
++				} else {
++					if err := p.skipValue(); err != nil {
++						ok = false
++						break
++					}
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *ModerateResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodePostIconResponse(body io.Reader, contentLength int64) (*PostIconResponse, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &PostIconResponse{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				if string(key) == "id" {
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++						break
++					}
++					out.ID = v
++				} else {
++					if err := p.skipValue(); err != nil {
++						ok = false
++						break
++					}
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *PostIconResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeTagsResponse(body io.Reader, contentLength int64) (*TagsResponse, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	res, err := parseTagsResponseBytes(b)
++	if err == nil {
++		return res, nil
++	}
++	var out *TagsResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func parseTagsResponseBytes(b []byte) (*TagsResponse, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return nil, nil
++	}
++	if p.i >= len(p.b) || p.b[p.i] != '{' {
++		return nil, errJSONFallback
++	}
++	p.i++
++	p.skipWS()
++	out := &TagsResponse{}
++	if p.i < len(p.b) && p.b[p.i] == '}' {
++		p.i++
++		if err := p.expectEOF(); err != nil {
++			return nil, err
++		}
++		return out, nil
++	}
++	for {
++		p.skipWS()
++		key, err := p.readKey()
++		if err != nil {
++			return nil, err
++		}
++		p.skipWS()
++		if p.i >= len(p.b) || p.b[p.i] != ':' {
++			return nil, errJSONFallback
++		}
++		p.i++
++		p.skipWS()
++		if string(key) == "tags" {
++			if p.skipNull() {
++				out.Tags = nil
++			} else if p.i >= len(p.b) || p.b[p.i] != '[' {
++				return nil, errJSONFallback
++			} else {
++				p.i++
++				p.skipWS()
++				if p.i < len(p.b) && p.b[p.i] == ']' {
++					p.i++
++					out.Tags = []*Tag{}
++				} else {
++					vals := make([]Tag, 0, 128)
++					for {
++						p.skipWS()
++						if p.skipNull() {
++							return nil, errJSONFallback
++						}
++						vals = append(vals, Tag{})
++						if err := p.parseTag(&vals[len(vals)-1]); err != nil {
++							return nil, err
++						}
++						p.skipWS()
++						if p.i >= len(p.b) {
++							return nil, errJSONFallback
++						}
++						if p.b[p.i] == ',' {
++							p.i++
++							continue
++						}
++						if p.b[p.i] == ']' {
++							p.i++
++							break
++						}
++						return nil, errJSONFallback
++					}
++					ptrs := make([]*Tag, len(vals))
++					for i := range vals {
++						ptrs[i] = &vals[i]
++					}
++					out.Tags = ptrs
++				}
++			}
++		} else {
++			if err := p.skipValue(); err != nil {
++				return nil, err
++			}
++		}
++		p.skipWS()
++		if p.i >= len(p.b) {
++			return nil, errJSONFallback
++		}
++		if p.b[p.i] == ',' {
++			p.i++
++			continue
++		}
++		if p.b[p.i] == '}' {
++			p.i++
++			break
++		}
++		return nil, errJSONFallback
++	}
++	if err := p.expectEOF(); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeUserStatistics(body io.Reader, contentLength int64) (*UserStatistics, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &UserStatistics{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				switch string(key) {
++				case "rank":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.Rank = v
++					}
++				case "viewers_count":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.ViewersCount = v
++					}
++				case "total_reactions":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.TotalReactions = v
++					}
++				case "total_livecomments":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.TotalLivecomments = v
++					}
++				case "total_tip":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.TotalTip = v
++					}
++				case "favorite_emoji":
++					v, err := p.readString()
++					if err != nil {
++						ok = false
++					} else {
++						out.FavoriteEmoji = v
++					}
++				default:
++					if err := p.skipValue(); err != nil {
++						ok = false
++					}
++				}
++				if !ok {
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *UserStatistics
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivestreamStatistics(body io.Reader, contentLength int64) (*LivestreamStatistics, error) {
++	bp, b, err := readAllPooled(body, contentLength)
++	defer putBodyBuf(bp)
++	if err != nil {
++		return nil, err
++	}
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &LivestreamStatistics{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				switch string(key) {
++				case "rank":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.Rank = v
++					}
++				case "viewers_count":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.ViewersCount = v
++					}
++				case "total_reactions":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.TotalReactions = v
++					}
++				case "total_reports":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.TotalReports = v
++					}
++				case "max_tip":
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++					} else {
++						out.MaxTip = v
++					}
++				default:
++					if err := p.skipValue(); err != nil {
++						ok = false
++					}
++				}
++				if !ok {
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *LivestreamStatistics
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// Fast JSON encoders (RFC 8259 / encoding/json compatible)
++
++const hexChars = "0123456789abcdef"
++
++func appendJSONString(dst []byte, s string) []byte {
++	dst = append(dst, '"')
++	start := 0
++	for i := 0; i < len(s); {
++		if b := s[i]; b < utf8.RuneSelf {
++			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
++				i++
++				continue
++			}
++			if start < i {
++				dst = append(dst, s[start:i]...)
++			}
++			switch b {
++			case '\\', '"':
++				dst = append(dst, '\\', b)
++			case '\n':
++				dst = append(dst, '\\', 'n')
++			case '\r':
++				dst = append(dst, '\\', 'r')
++			case '\t':
++				dst = append(dst, '\\', 't')
++			default:
++				dst = append(dst, '\\', 'u', '0', '0', hexChars[b>>4], hexChars[b&0x0f])
++			}
++			i++
++			start = i
++			continue
++		}
++		c, size := utf8.DecodeRuneInString(s[i:])
++		if c == utf8.RuneError && size == 1 {
++			if start < i {
++				dst = append(dst, s[start:i]...)
++			}
++			dst = append(dst, `\ufffd`...)
++			i += size
++			start = i
++			continue
++		}
++		if c == '\u2028' || c == '\u2029' {
++			if start < i {
++				dst = append(dst, s[start:i]...)
++			}
++			dst = append(dst, `\u202`...)
++			dst = append(dst, hexChars[c&0x0f])
++			i += size
++			start = i
++			continue
++		}
++		i += size
++	}
++	if start < len(s) {
++		dst = append(dst, s[start:]...)
++	}
++	dst = append(dst, '"')
++	return dst
++}
++
++func appendPostLivecommentJSON(dst []byte, comment string, tip int64) []byte {
++	dst = append(dst, `{"comment":`...)
++	dst = appendJSONString(dst, comment)
++	dst = append(dst, `,"tip":`...)
++	dst = strconv.AppendInt(dst, tip, 10)
++	dst = append(dst, '}')
++	return dst
++}
++
++func appendPostReactionJSON(dst []byte, emojiName string) []byte {
++	dst = append(dst, `{"emoji_name":`...)
++	dst = appendJSONString(dst, emojiName)
++	dst = append(dst, '}')
++	return dst
++}
++
++func appendModerateJSON(dst []byte, ngWord string) []byte {
++	dst = append(dst, `{"ng_word":`...)
++	dst = appendJSONString(dst, ngWord)
++	dst = append(dst, '}')
++	return dst
++}
++
++func appendReserveLivestreamJSON(dst []byte, r *ReserveLivestreamRequest) []byte {
++	dst = append(dst, `{"tags":`...)
++	if r.Tags == nil {
++		dst = append(dst, "null"...)
++	} else {
++		dst = append(dst, '[')
++		for i, id := range r.Tags {
++			if i > 0 {
++				dst = append(dst, ',')
++			}
++			dst = strconv.AppendInt(dst, id, 10)
++		}
++		dst = append(dst, ']')
++	}
++	dst = append(dst, `,"title":`...)
++	dst = appendJSONString(dst, r.Title)
++	dst = append(dst, `,"description":`...)
++	dst = appendJSONString(dst, r.Description)
++	dst = append(dst, `,"playlist_url":`...)
++	dst = appendJSONString(dst, r.PlaylistUrl)
++	dst = append(dst, `,"thumbnail_url":`...)
++	dst = appendJSONString(dst, r.ThumbnailUrl)
++	dst = append(dst, `,"start_at":`...)
++	dst = strconv.AppendInt(dst, r.StartAt, 10)
++	dst = append(dst, `,"end_at":`...)
++	dst = strconv.AppendInt(dst, r.EndAt, 10)
++	dst = append(dst, '}')
++	return dst
++}
++
++func appendLoginJSON(dst []byte, r *LoginRequest) []byte {
++	dst = append(dst, `{"username":`...)
++	dst = appendJSONString(dst, r.Username)
++	dst = append(dst, `,"password":`...)
++	dst = appendJSONString(dst, r.Password)
++	dst = append(dst, '}')
++	return dst
++}
++
++func appendRegisterJSON(dst []byte, r *RegisterRequest) []byte {
++	dst = append(dst, `{"name":`...)
++	dst = appendJSONString(dst, r.Name)
++	dst = append(dst, `,"display_name":`...)
++	dst = appendJSONString(dst, r.DisplayName)
++	dst = append(dst, `,"description":`...)
++	dst = appendJSONString(dst, r.Description)
++	dst = append(dst, `,"password":`...)
++	dst = appendJSONString(dst, r.Password)
++	dst = append(dst, `,"theme":{"dark_mode":`...)
++	if r.Theme.DarkMode {
++		dst = append(dst, "true}}"...)
++	} else {
++		dst = append(dst, "false}}"...)
++	}
++	return dst
++}
++
++func appendPostIconJSON(dst []byte, img []byte) []byte {
++	if img == nil {
++		return append(dst, `{"image":null}`...)
++	}
++	encLen := base64.StdEncoding.EncodedLen(len(img))
++	need := 11 + encLen + 2
++	if cap(dst)-len(dst) < need {
++		nb := make([]byte, len(dst), len(dst)+need)
++		copy(nb, dst)
++		dst = nb
++	}
++	dst = append(dst, `{"image":"`...)
++	off := len(dst)
++	dst = dst[:off+encLen]
++	base64.StdEncoding.Encode(dst[off:], img)
++	dst = append(dst, `"}`...)
++	return dst
++}
++
++// Direct byte-slice decoders (used by fastHTTP1Client with zero intermediate io.Reader)
++
++func decodeLivecommentsBytes(b []byte) ([]*Livecomment, error) {
++	if res, err := parseLivecommentsBytes(b); err == nil {
++		return res, nil
++	}
++	out := []*Livecomment{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return out, err
++	}
++	return out, nil
++}
++
++func decodeReactionsBytes(b []byte) ([]Reaction, error) {
++	if res, err := parseReactionsBytes(b); err == nil {
++		return res, nil
++	}
++	out := []Reaction{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivestreamsBytes(b []byte) ([]*Livestream, error) {
++	if res, err := parseLivestreamsBytes(b); err == nil {
++		return res, nil
++	}
++	var out []*Livestream
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivecommentReportsBytes(b []byte) ([]LivecommentReport, error) {
++	if res, err := parseLivecommentReportsBytes(b); err == nil {
++		return res, nil
++	}
++	out := []LivecommentReport{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return out, err
++	}
++	return out, nil
++}
++
++func decodeNGWordsBytes(b []byte) ([]*NGWord, error) {
++	if res, err := parseNGWordsBytes(b); err == nil {
++		return res, nil
++	}
++	var out []*NGWord
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodePostLivecommentResponseBytes(b []byte) (*PostLivecommentResponse, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &PostLivecommentResponse{}
++		if err := p.parsePostLivecommentResponse(out); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *PostLivecommentResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivecommentReportBytes(b []byte) (*LivecommentReport, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &LivecommentReport{}
++		if err := p.parseLivecommentReport(out, nil); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *LivecommentReport
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeReactionBytes(b []byte) (*Reaction, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Reaction{}
++		if err := p.parseReaction(out, nil); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	out := &Reaction{}
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivestreamBytes(b []byte) (*Livestream, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Livestream{}
++		if err := p.parseLivestream(out, nil); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *Livestream
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeUserBytes(b []byte) (*User, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &User{}
++		if err := p.parseUser(out); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *User
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeThemeBytes(b []byte) (*Theme, error) {
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.skipNull() {
++		if p.expectEOF() == nil {
++			return nil, nil
++		}
++	} else {
++		out := &Theme{}
++		if err := p.parseTheme(out); err == nil && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *Theme
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeModerateResponseBytes(b []byte) (*ModerateResponse, error) {
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &ModerateResponse{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				if string(key) == "word_id" {
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++						break
++					}
++					out.WordID = v
++				} else if err := p.skipValue(); err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *ModerateResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodePostIconResponseBytes(b []byte) (*PostIconResponse, error) {
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &PostIconResponse{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				if string(key) == "id" {
++					v, err := p.readInt64()
++					if err != nil {
++						ok = false
++						break
++					}
++					out.ID = v
++				} else if err := p.skipValue(); err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *PostIconResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeTagsResponseBytes(b []byte) (*TagsResponse, error) {
++	if res, err := parseTagsResponseBytes(b); err == nil {
++		return res, nil
++	}
++	var out *TagsResponse
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeUserStatisticsBytes(b []byte) (*UserStatistics, error) {
++	p := newFastJSON(b, true)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &UserStatistics{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				switch string(key) {
++				case "rank":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.Rank = v
++					}
++				case "viewers_count":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.ViewersCount = v
++					}
++				case "total_reactions":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.TotalReactions = v
++					}
++				case "total_livecomments":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.TotalLivecomments = v
++					}
++				case "total_tip":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.TotalTip = v
++					}
++				case "favorite_emoji":
++					if v, err := p.readString(); err != nil {
++						ok = false
++					} else {
++						out.FavoriteEmoji = v
++					}
++				default:
++					if err := p.skipValue(); err != nil {
++						ok = false
++					}
++				}
++				if !ok {
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *UserStatistics
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func decodeLivestreamStatisticsBytes(b []byte) (*LivestreamStatistics, error) {
++	p := newFastJSON(b, false)
++	p.skipWS()
++	if p.i < len(p.b) && p.b[p.i] == '{' {
++		p.i++
++		out := &LivestreamStatistics{}
++		ok := true
++		p.skipWS()
++		if p.i < len(p.b) && p.b[p.i] == '}' {
++			p.i++
++		} else {
++			for {
++				p.skipWS()
++				key, err := p.readKey()
++				if err != nil {
++					ok = false
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) || p.b[p.i] != ':' {
++					ok = false
++					break
++				}
++				p.i++
++				p.skipWS()
++				switch string(key) {
++				case "rank":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.Rank = v
++					}
++				case "viewers_count":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.ViewersCount = v
++					}
++				case "total_reactions":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.TotalReactions = v
++					}
++				case "total_reports":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.TotalReports = v
++					}
++				case "max_tip":
++					if v, err := p.readInt64(); err != nil {
++						ok = false
++					} else {
++						out.MaxTip = v
++					}
++				default:
++					if err := p.skipValue(); err != nil {
++						ok = false
++					}
++				}
++				if !ok {
++					break
++				}
++				p.skipWS()
++				if p.i >= len(p.b) {
++					ok = false
++					break
++				}
++				if p.b[p.i] == ',' {
++					p.i++
++					continue
++				}
++				if p.b[p.i] == '}' {
++					p.i++
++					break
++				}
++				ok = false
++				break
++			}
++		}
++		if ok && p.expectEOF() == nil {
++			return out, nil
++		}
++	}
++	var out *LivestreamStatistics
++	if err := json.Unmarshal(b, &out); err != nil {
++		return nil, err
++	}
++	return out, nil
++}
+diff --git a/isupipe/fast_json_test.go b/isupipe/fast_json_test.go
+new file mode 100644
+index 0000000..76ea44c
+--- /dev/null
++++ b/isupipe/fast_json_test.go
+@@ -0,0 +1,223 @@
++package isupipe
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/url"
++	"reflect"
++	"testing"
++
++	"github.com/go-playground/validator/v10"
++)
++
++func TestFastJSONDecodersMatchStdlib(t *testing.T) {
++	sampleUser := User{
++		ID:          42,
++		Name:        "alice",
++		DisplayName: "Alice \"Wonder\"\nLand",
++		Description: "desc <tag> & 日本語",
++		Theme:       Theme{DarkMode: true},
++		IconHash:    "abc123def456",
++	}
++	sampleLS := Livestream{
++		ID:           100,
++		Owner:        sampleUser,
++		Tags:         []Tag{{ID: 1, Name: "music"}, {ID: 2, Name: "game"}},
++		Title:        "Live Stream 1",
++		Description:  "Hello\tworld",
++		PlaylistUrl:  "https://example.com/playlist.m3u8",
++		ThumbnailUrl: "https://example.com/thumb.jpg",
++		StartAt:      1700000000,
++		EndAt:        1700003600,
++	}
++	sampleLC := &Livecomment{
++		ID:         777,
++		User:       sampleUser,
++		Livestream: sampleLS,
++		Comment:    "nice stream! \\ \"quoted\"",
++		Tip:        100,
++		CreatedAt:  1700000100,
++	}
++
++	// Livecomments
++	lcJSON, _ := json.Marshal([]*Livecomment{sampleLC, sampleLC})
++	if gotFast, err := parseLivecommentsBytes(lcJSON); err != nil {
++		t.Fatalf("parseLivecommentsBytes fell back unexpectedly: %v", err)
++	} else {
++		var wantLC []*Livecomment
++		_ = json.Unmarshal(lcJSON, &wantLC)
++		if !reflect.DeepEqual(gotFast, wantLC) {
++			t.Fatalf("parseLivecommentsBytes mismatch:\ngot:  %#v\nwant: %#v", gotFast, wantLC)
++		}
++	}
++	// Direct test of \u0026 and surrogate pair in parseLivestreamsBytes (must NOT fall back!)
++	uJSON := []byte(`[{"id":1,"owner":{"id":2,"name":"n","display_name":"A\u0026B","description":"line1\n\ud83d\ude00","theme":{"id":2,"dark_mode":true},"icon_hash":"h"},"tags":[{"id":1,"name":"t"}],"title":"T\u003c1\u003e","description":"D","playlist_url":"P","thumbnail_url":"TH","start_at":10,"end_at":20}]`)
++	gotU, err := parseLivestreamsBytes(uJSON)
++	if err != nil {
++		t.Fatalf("parseLivestreamsBytes fell back on \\uXXXX: %v", err)
++	}
++	var wantU []*Livestream
++	_ = json.Unmarshal(uJSON, &wantU)
++	if !reflect.DeepEqual(gotU, wantU) {
++		t.Fatalf("parseLivestreamsBytes unicode mismatch:\ngot:  %#v\nwant: %#v", gotU[0], wantU[0])
++	}
++	gotLC, err := decodeLivecomments(bytes.NewReader(lcJSON), int64(len(lcJSON)))
++	if err != nil {
++		t.Fatalf("decodeLivecomments error: %v", err)
++	}
++	var wantLC []*Livecomment
++	_ = json.Unmarshal(lcJSON, &wantLC)
++	if !reflect.DeepEqual(gotLC, wantLC) {
++		t.Fatalf("decodeLivecomments mismatch:\ngot:  %#v\nwant: %#v", gotLC, wantLC)
++	}
++
++	// Reactions
++	rxJSON, _ := json.Marshal([]Reaction{{ID: 1, EmojiName: "fire", User: sampleUser, Livestream: sampleLS, CreatedAt: 12345}})
++	gotRx, err := decodeReactions(bytes.NewReader(rxJSON), int64(len(rxJSON)))
++	if err != nil {
++		t.Fatalf("decodeReactions error: %v", err)
++	}
++	var wantRx []Reaction
++	_ = json.Unmarshal(rxJSON, &wantRx)
++	if !reflect.DeepEqual(gotRx, wantRx) {
++		t.Fatalf("decodeReactions mismatch")
++	}
++
++	// Livestreams
++	lsJSON, _ := json.Marshal([]*Livestream{&sampleLS})
++	gotLS, err := decodeLivestreams(bytes.NewReader(lsJSON), int64(len(lsJSON)))
++	if err != nil {
++		t.Fatalf("decodeLivestreams error: %v", err)
++	}
++	var wantLS []*Livestream
++	_ = json.Unmarshal(lsJSON, &wantLS)
++	if !reflect.DeepEqual(gotLS, wantLS) {
++		t.Fatalf("decodeLivestreams mismatch")
++	}
++
++	// Reports
++	repJSON, _ := json.Marshal([]LivecommentReport{{ID: 9, Reporter: sampleUser, Livecomment: *sampleLC, CreatedAt: 555}})
++	gotRep, err := decodeLivecommentReports(bytes.NewReader(repJSON), int64(len(repJSON)))
++	if err != nil {
++		t.Fatalf("decodeLivecommentReports error: %v", err)
++	}
++	var wantRep []LivecommentReport
++	_ = json.Unmarshal(repJSON, &wantRep)
++	if !reflect.DeepEqual(gotRep, wantRep) {
++		t.Fatalf("decodeLivecommentReports mismatch")
++	}
++
++	// TagsResponse
++	trJSON, _ := json.Marshal(&TagsResponse{Tags: []*Tag{{ID: 1, Name: "a"}, {ID: 2, Name: "b"}}})
++	gotTR, err := decodeTagsResponse(bytes.NewReader(trJSON), int64(len(trJSON)))
++	if err != nil {
++		t.Fatalf("decodeTagsResponse error: %v", err)
++	}
++	var wantTR *TagsResponse
++	_ = json.Unmarshal(trJSON, &wantTR)
++	if !reflect.DeepEqual(gotTR, wantTR) {
++		t.Fatalf("decodeTagsResponse mismatch")
++	}
++
++	// Malformed JSON must return error!
++	badInputs := []string{"", "{", "[{", `[{"id":"notanint"}]`, `[{"id":1}] trailing`, `{"word_id":01}`}
++	for _, bad := range badInputs {
++		if _, err := decodeLivecomments(bytes.NewBufferString(bad), int64(len(bad))); err == nil {
++			t.Fatalf("expected error for malformed livecomments JSON %q", bad)
++		}
++		if _, err := decodeModerateResponse(bytes.NewBufferString(bad), int64(len(bad))); err == nil {
++			t.Fatalf("expected error for malformed moderate JSON %q", bad)
++		}
++	}
++}
++
++func TestFastJSONEncodersMatchStdlib(t *testing.T) {
++	check := func(name string, got []byte, v any) {
++		want, err := json.Marshal(v)
++		if err != nil {
++			t.Fatalf("%s marshal err: %v", name, err)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", name, got, want)
++		}
++	}
++
++	pcr := &PostLivecommentRequest{Comment: "hi \"world\"\n<tag>&\u2028日本語", Tip: 500}
++	check("PostLivecommentRequest", appendPostLivecommentJSON(nil, pcr.Comment, pcr.Tip), pcr)
++
++	prr := &PostReactionRequest{EmojiName: "thumbs_up"}
++	check("PostReactionRequest", appendPostReactionJSON(nil, prr.EmojiName), prr)
++
++	mr := &ModerateRequest{NGWord: "bad\\word"}
++	check("ModerateRequest", appendModerateJSON(nil, mr.NGWord), mr)
++
++	rlr := &ReserveLivestreamRequest{
++		Tags:         []int64{1, 2, 3},
++		Title:        "t",
++		Description:  "d",
++		PlaylistUrl:  "http://a",
++		ThumbnailUrl: "http://b",
++		StartAt:      10,
++		EndAt:        20,
++	}
++	check("ReserveLivestreamRequest", appendReserveLivestreamJSON(nil, rlr), rlr)
++
++	lr := &LoginRequest{Username: "u", Password: "p\"\\"}
++	check("LoginRequest", appendLoginJSON(nil, lr), lr)
++
++	rr := &RegisterRequest{Name: "n", DisplayName: "dn", Description: "d", Password: "p", Theme: Theme{DarkMode: true}}
++	check("RegisterRequest", appendRegisterJSON(nil, rr), rr)
++
++	pir := &PostIconRequest{Image: []byte{0, 1, 2, 255, 128}}
++	check("PostIconRequest", appendPostIconJSON(nil, pir.Image), pir)
++}
++
++func TestFastValidateMatchesValidatorV10(t *testing.T) {
++	req := &http.Request{Method: "GET", URL: &url.URL{Path: "/test"}}
++	v := validator.New(validator.WithRequiredStructEnabled())
++
++	validUserObj := User{ID: 1, Name: "u", DisplayName: "U", Description: "D", IconHash: "h"}
++	validLSObj := Livestream{
++		ID: 1, Owner: validUserObj, Tags: []Tag{{ID: 1, Name: "t"}},
++		Title: "T", Description: "D", PlaylistUrl: "P", ThumbnailUrl: "TH", StartAt: 1, EndAt: 2,
++	}
++
++	// Valid cases must pass both
++	if !fastValidateStruct(&validUserObj) || v.Struct(&validUserObj) != nil {
++		t.Fatal("validUserObj failed")
++	}
++	if !fastValidateStruct(&validLSObj) || v.Struct(&validLSObj) != nil {
++		t.Fatal("validLSObj failed")
++	}
++	if !fastValidateSlice([]*Livestream{}) || v.Var([]*Livestream{}, "dive,required") != nil {
++		t.Fatal("empty slice failed")
++	}
++
++	// Invalid cases: fastValidate must return false, and ValidateResponse/Slice must fail via fallback
++	badLS := validLSObj
++	badLS.Tags = nil
++	if fastValidateStruct(&badLS) {
++		t.Fatal("expected fastValidateStruct to reject nil Tags")
++	}
++	if v.Struct(&badLS) == nil {
++		t.Fatal("expected validator v10 to reject nil Tags")
++	}
++	if err := ValidateResponse(req, &badLS); err == nil {
++		t.Fatal("expected ValidateResponse error for nil Tags")
++	}
++
++	emptyTagsLS := validLSObj
++	emptyTagsLS.Tags = []Tag{}
++	if (ValidateResponse(req, &emptyTagsLS) == nil) != (v.Struct(&emptyTagsLS) == nil) {
++		t.Fatal("ValidateResponse disagreed with validator v10 on empty Tags slice")
++	}
++
++	badSlice := []*Livestream{nil}
++	if fastValidateSlice(badSlice) {
++		t.Fatal("expected fastValidateSlice to reject nil element")
++	}
++	if v.Var(badSlice, "dive,required") == nil {
++		t.Fatal("expected validator v10 to reject nil element")
++	}
++}
+diff --git a/isupipe/validate_response.go b/isupipe/validate_response.go
+index fc96b49..6b567fe 100644
+--- a/isupipe/validate_response.go
++++ b/isupipe/validate_response.go
+@@ -14,7 +14,175 @@ func init() {
+ 	validate = validator.New(validator.WithRequiredStructEnabled())
+ }
+ 
++func validTag(t *Tag) bool {
++	return t != nil && t.ID != 0 && t.Name != ""
++}
++
++func validUser(u *User) bool {
++	return u != nil && u.ID != 0 && u.Name != "" && u.DisplayName != "" && u.Description != "" && u.IconHash != ""
++}
++
++func validLivestream(l *Livestream) bool {
++	if l == nil || l.ID == 0 || !validUser(&l.Owner) || len(l.Tags) == 0 ||
++		l.Title == "" || l.Description == "" || l.PlaylistUrl == "" || l.ThumbnailUrl == "" ||
++		l.StartAt == 0 || l.EndAt == 0 {
++		return false
++	}
++	for i := range l.Tags {
++		if l.Tags[i].ID == 0 || l.Tags[i].Name == "" {
++			return false
++		}
++	}
++	return true
++}
++
++func validLivecomment(lc *Livecomment) bool {
++	return lc != nil && lc.ID != 0 && validUser(&lc.User) && validLivestream(&lc.Livestream) &&
++		lc.Comment != "" && lc.CreatedAt != 0
++}
++
++func validPostLivecommentResponse(lc *PostLivecommentResponse) bool {
++	return lc != nil && lc.ID != 0 && validUser(&lc.User) && validLivestream(&lc.Livestream) &&
++		lc.Comment != "" && lc.CreatedAt != 0
++}
++
++func validLivecommentReport(r *LivecommentReport) bool {
++	return r != nil && r.ID != 0 && validUser(&r.Reporter) && validLivecomment(&r.Livecomment) && r.CreatedAt != 0
++}
++
++func validNGWord(w *NGWord) bool {
++	return w != nil && w.ID != 0 && w.UserID != 0 && w.LivestreamID != 0 && w.Word != "" && w.CreatedAt != 0
++}
++
++func validReaction(r *Reaction) bool {
++	return r != nil && r.ID != 0 && r.EmojiName != "" && validUser(&r.User) && validLivestream(&r.Livestream) && r.CreatedAt != 0
++}
++
++func validTagsResponse(tr *TagsResponse) bool {
++	if tr == nil || len(tr.Tags) == 0 {
++		return false
++	}
++	for _, t := range tr.Tags {
++		if !validTag(t) {
++			return false
++		}
++	}
++	return true
++}
++
++func fastValidateStruct(response interface{}) (ok bool) {
++	switch v := response.(type) {
++	case *User:
++		return validUser(v)
++	case User:
++		return validUser(&v)
++	case *Livestream:
++		return validLivestream(v)
++	case Livestream:
++		return validLivestream(&v)
++	case *Livecomment:
++		return validLivecomment(v)
++	case Livecomment:
++		return validLivecomment(&v)
++	case *PostLivecommentResponse:
++		return validPostLivecommentResponse(v)
++	case PostLivecommentResponse:
++		return validPostLivecommentResponse(&v)
++	case *LivecommentReport:
++		return validLivecommentReport(v)
++	case LivecommentReport:
++		return validLivecommentReport(&v)
++	case *ModerateResponse:
++		return v != nil && v.WordID != 0
++	case ModerateResponse:
++		return v.WordID != 0
++	case *NGWord:
++		return validNGWord(v)
++	case NGWord:
++		return validNGWord(&v)
++	case *Reaction:
++		return validReaction(v)
++	case Reaction:
++		return validReaction(&v)
++	case *TagsResponse:
++		return validTagsResponse(v)
++	case TagsResponse:
++		return validTagsResponse(&v)
++	case *Tag:
++		return validTag(v)
++	case Tag:
++		return validTag(&v)
++	case *PostIconResponse:
++		return v != nil && v.ID != 0
++	case PostIconResponse:
++		return v.ID != 0
++	case *LivestreamStatistics:
++		return v != nil && v.Rank != 0
++	case LivestreamStatistics:
++		return v.Rank != 0
++	case *UserStatistics:
++		return v != nil && v.Rank != 0
++	case UserStatistics:
++		return v.Rank != 0
++	case *PaymentResult:
++		return v != nil
++	case PaymentResult:
++		return true
++	case *InitializeResponse:
++		return v != nil && v.Language != ""
++	case InitializeResponse:
++		return v.Language != ""
++	default:
++		return false
++	}
++}
++
++func fastValidateSlice(slice interface{}) (ok bool) {
++	switch s := slice.(type) {
++	case []*Livecomment:
++		for _, v := range s {
++			if !validLivecomment(v) {
++				return false
++			}
++		}
++		return true
++	case []LivecommentReport:
++		for i := range s {
++			if !validLivecommentReport(&s[i]) {
++				return false
++			}
++		}
++		return true
++	case []*NGWord:
++		for _, v := range s {
++			if !validNGWord(v) {
++				return false
++			}
++		}
++		return true
++	case []Reaction:
++		for i := range s {
++			if !validReaction(&s[i]) {
++				return false
++			}
++		}
++		return true
++	case []*Livestream:
++		for _, v := range s {
++			if !validLivestream(v) {
++				return false
++			}
++		}
++		return true
++	default:
++		return false
++	}
++}
++
+ func ValidateResponse(req *http.Request, response interface{}) error {
++	if fastValidateStruct(response) {
++		return nil
++	}
+ 	lgr := zap.S()
+ 	if err := validate.Struct(response); err != nil {
+ 		if _, ok := err.(*validator.InvalidValidationError); ok {
+@@ -34,6 +202,9 @@ func ValidateResponse(req *http.Request, response interface{}) error {
+ }
+ 
+ func ValidateSlice(req *http.Request, slice interface{}) error {
++	if fastValidateSlice(slice) {
++		return nil
++	}
+ 	lgr := zap.S()
+ 	if err := validate.Var(slice, "dive,required"); err != nil {
+ 		if _, ok := err.(*validator.InvalidValidationError); ok {
+diff --git a/overlay/rsa.patch b/overlay/rsa.patch
+new file mode 100644
+index 0000000..9a155aa
+--- /dev/null
++++ b/overlay/rsa.patch
+@@ -0,0 +1,162 @@
++--- /tmp/golang/src/crypto/rsa/rsa.go	2023-09-28 20:21:36.000000000 +0000
+++++ /tmp/rsa.go.new	2026-12-08 00:05:50.244215127 +0000
++@@ -25,8 +25,83 @@
++ // all depend on the selected key size.
++ package rsa
++ 
+++/*
+++#cgo LDFLAGS: -l:libcrypto.so.3
+++#include <openssl/bn.h>
+++#include <stdlib.h>
+++
+++typedef struct {
+++    BIGNUM *n;
+++    BN_MONT_CTX *mont;
+++    int nlen;
+++} ossl_rsa_mod;
+++
+++typedef struct {
+++    BN_CTX *ctx;
+++    BIGNUM *m;
+++    BIGNUM *r;
+++    BIGNUM *e;
+++} ossl_rsa_work;
+++
+++static ossl_rsa_mod* ossl_rsa_mod_new(const unsigned char *nb, int nlen) {
+++    BN_CTX *ctx = BN_CTX_new();
+++    if (!ctx) return NULL;
+++    BIGNUM *n = BN_bin2bn(nb, nlen, NULL);
+++    if (!n) { BN_CTX_free(ctx); return NULL; }
+++    BN_MONT_CTX *mont = BN_MONT_CTX_new();
+++    if (!mont || !BN_MONT_CTX_set(mont, n, ctx)) {
+++        BN_MONT_CTX_free(mont);
+++        BN_free(n);
+++        BN_CTX_free(ctx);
+++        return NULL;
+++    }
+++    BN_CTX_free(ctx);
+++    ossl_rsa_mod *mod = (ossl_rsa_mod*)malloc(sizeof(ossl_rsa_mod));
+++    if (!mod) { BN_MONT_CTX_free(mont); BN_free(n); return NULL; }
+++    mod->n = n;
+++    mod->mont = mont;
+++    mod->nlen = nlen;
+++    return mod;
+++}
+++
+++static void ossl_rsa_mod_free(ossl_rsa_mod *mod) {
+++    if (!mod) return;
+++    BN_MONT_CTX_free(mod->mont);
+++    BN_free(mod->n);
+++    free(mod);
+++}
+++
+++static ossl_rsa_work* ossl_rsa_work_new(void) {
+++    ossl_rsa_work *w = (ossl_rsa_work*)malloc(sizeof(ossl_rsa_work));
+++    if (!w) return NULL;
+++    w->ctx = BN_CTX_new();
+++    w->m = BN_new();
+++    w->r = BN_new();
+++    w->e = BN_new();
+++    if (!w->ctx || !w->m || !w->r || !w->e) {
+++        BN_CTX_free(w->ctx); BN_free(w->m); BN_free(w->r); BN_free(w->e);
+++        free(w);
+++        return NULL;
+++    }
+++    return w;
+++}
+++
+++static int ossl_rsa_mod_exp(ossl_rsa_mod *mod, ossl_rsa_work *w, unsigned long e,
+++                            const unsigned char *in, int inlen, unsigned char *out) {
+++    if (!BN_bin2bn(in, inlen, w->m)) return -1;
+++    if (BN_cmp(w->m, mod->n) >= 0) return -2;
+++    if (!BN_set_word(w->e, e)) return -1;
+++    if (!BN_mod_exp_mont(w->r, w->m, w->e, mod->n, w->ctx, mod->mont)) return -1;
+++    if (BN_bn2binpad(w->r, out, mod->nlen) != mod->nlen) return -1;
+++    return 0;
+++}
+++*/
+++import "C"
+++
++ import (
++ 	"crypto"
+++	"sync"
+++	"unsafe"
++ 	"crypto/internal/bigmod"
++ 	"crypto/internal/boring"
++ 	"crypto/internal/boring/bbig"
++@@ -475,13 +550,71 @@
++ // be returned if the size of the salt is too large.
++ var ErrMessageTooLong = errors.New("crypto/rsa: message too long for RSA key size")
++ 
+++var (
+++	osslModMu    sync.RWMutex
+++	osslModCache = make(map[string]*C.ossl_rsa_mod, 16)
+++	osslWorkPool = sync.Pool{
+++		New: func() any {
+++			return C.ossl_rsa_work_new()
+++		},
+++	}
+++)
+++
+++func getOsslMod(n *big.Int) *C.ossl_rsa_mod {
+++	if n == nil || n.Sign() <= 0 || n.Bit(0) == 0 {
+++		return nil
+++	}
+++	nb := n.Bytes()
+++	if len(nb) == 0 {
+++		return nil
+++	}
+++	key := string(nb)
+++	osslModMu.RLock()
+++	mod := osslModCache[key]
+++	full := len(osslModCache) >= 256
+++	osslModMu.RUnlock()
+++	if mod != nil || full {
+++		return mod
+++	}
+++	mod = C.ossl_rsa_mod_new((*C.uchar)(unsafe.Pointer(&nb[0])), C.int(len(nb)))
+++	if mod == nil {
+++		return nil
+++	}
+++	osslModMu.Lock()
+++	if existing := osslModCache[key]; existing != nil {
+++		osslModMu.Unlock()
+++		C.ossl_rsa_mod_free(mod)
+++		return existing
+++	}
+++	if len(osslModCache) >= 256 {
+++		osslModMu.Unlock()
+++		C.ossl_rsa_mod_free(mod)
+++		return nil
+++	}
+++	osslModCache[key] = mod
+++	osslModMu.Unlock()
+++	return mod
+++}
+++
++ func encrypt(pub *PublicKey, plaintext []byte) ([]byte, error) {
++ 	boring.Unreachable()
++ 
++-	// Most of the CPU time for encryption and verification is spent in this
++-	// NewModulusFromBig call, because PublicKey doesn't have a Precomputed
++-	// field. If performance becomes an issue, consider placing a private
++-	// sync.Once on PublicKey to compute this.
+++	if pub != nil && pub.E > 0 && len(plaintext) > 0 {
+++		if mod := getOsslMod(pub.N); mod != nil && len(plaintext) <= int(mod.nlen) {
+++			w, _ := osslWorkPool.Get().(*C.ossl_rsa_work)
+++			if w != nil {
+++				out := make([]byte, int(mod.nlen))
+++				rc := C.ossl_rsa_mod_exp(mod, w, C.ulong(pub.E),
+++					(*C.uchar)(unsafe.Pointer(&plaintext[0])), C.int(len(plaintext)),
+++					(*C.uchar)(unsafe.Pointer(&out[0])))
+++				osslWorkPool.Put(w)
+++				if rc == 0 {
+++					return out, nil
+++				}
+++			}
+++		}
+++	}
+++
++ 	N, err := bigmod.NewModulusFromBig(pub.N)
++ 	if err != nil {
++ 		return nil, err
+diff --git a/overlay/tls_conn.patch b/overlay/tls_conn.patch
+new file mode 100644
+index 0000000..cf0b2c7
+--- /dev/null
++++ b/overlay/tls_conn.patch
+@@ -0,0 +1,26 @@
++--- /tmp/golang/src/crypto/tls/conn.go	2023-09-28 20:21:36.000000000 +0000
+++++ /tmp/conn.go.new	2026-12-08 00:05:29.560192216 +0000
++@@ -99,6 +99,7 @@
++ 	// input/output
++ 	in, out   halfConn
++ 	rawInput  bytes.Buffer // raw input, starting with a record header
+++	alr       atLeastReader
++ 	input     bytes.Reader // application data waiting to be read, from rawInput.Next
++ 	hand      bytes.Buffer // handshake data waiting to be read
++ 	buffering bool         // whether records are buffered in sendBuf
++@@ -823,8 +824,13 @@
++ 	// There might be extra input waiting on the wire. Make a best effort
++ 	// attempt to fetch it so that it can be used in (*Conn).Read to
++ 	// "predict" closeNotify alerts.
++-	c.rawInput.Grow(needs + bytes.MinRead)
++-	_, err := c.rawInput.ReadFrom(&atLeastReader{r, int64(needs)})
+++	grow := needs + 4096
+++	if needs > 4096 {
+++		grow = needs + bytes.MinRead
+++	}
+++	c.rawInput.Grow(grow)
+++	c.alr = atLeastReader{r, int64(needs)}
+++	_, err := c.rawInput.ReadFrom(&c.alr)
++ 	return err
++ }
++ 
+diff --git a/overlay/x25519.patch b/overlay/x25519.patch
+new file mode 100644
+index 0000000..0a54335
+--- /dev/null
++++ b/overlay/x25519.patch
+@@ -0,0 +1,302 @@
++--- /tmp/golang/src/crypto/ecdh/x25519.go	2023-09-28 20:21:36.000000000 +0000
+++++ /tmp/x25519.go.new	2026-12-08 00:15:26.909242799 +0000
++@@ -4,11 +4,243 @@
++ 
++ package ecdh
++ 
+++/*
+++#cgo CFLAGS: -O3
+++#include <stdint.h>
+++#include <string.h>
+++
+++typedef uint64_t x25519_fe[5];
+++typedef __uint128_t x25519_u128;
+++
+++static inline uint64_t x25519_load64_le(const uint8_t *p) {
+++    uint64_t v;
+++    memcpy(&v, p, 8);
+++    return v;
+++}
+++
+++static void x25519_fe_frombytes(x25519_fe h, const uint8_t s[32]) {
+++    const uint64_t mask = (1ULL << 51) - 1;
+++    h[0] = x25519_load64_le(s) & mask;
+++    h[1] = (x25519_load64_le(s + 6) >> 3) & mask;
+++    h[2] = (x25519_load64_le(s + 12) >> 6) & mask;
+++    h[3] = (x25519_load64_le(s + 19) >> 1) & mask;
+++    h[4] = (x25519_load64_le(s + 24) >> 12) & mask;
+++}
+++
+++static void x25519_fe_tobytes(uint8_t s[32], const x25519_fe h) {
+++    const uint64_t mask = (1ULL << 51) - 1;
+++    uint64_t t[5];
+++    for (int i = 0; i < 5; i++) t[i] = h[i];
+++    uint64_t c;
+++    c = t[0] >> 51; t[0] &= mask; t[1] += c;
+++    c = t[1] >> 51; t[1] &= mask; t[2] += c;
+++    c = t[2] >> 51; t[2] &= mask; t[3] += c;
+++    c = t[3] >> 51; t[3] &= mask; t[4] += c;
+++    c = t[4] >> 51; t[4] &= mask; t[0] += c * 19;
+++    c = t[0] >> 51; t[0] &= mask; t[1] += c;
+++
+++    uint64_t q = (t[0] + 19) >> 51;
+++    q = (t[1] + q) >> 51;
+++    q = (t[2] + q) >> 51;
+++    q = (t[3] + q) >> 51;
+++    q = (t[4] + q) >> 51;
+++
+++    t[0] += 19 * q;
+++    c = t[0] >> 51; t[0] &= mask; t[1] += c;
+++    c = t[1] >> 51; t[1] &= mask; t[2] += c;
+++    c = t[2] >> 51; t[2] &= mask; t[3] += c;
+++    c = t[3] >> 51; t[3] &= mask; t[4] += c;
+++    t[4] &= mask;
+++
+++    uint64_t w0 = t[0] | (t[1] << 51);
+++    uint64_t w1 = (t[1] >> 13) | (t[2] << 38);
+++    uint64_t w2 = (t[2] >> 26) | (t[3] << 25);
+++    uint64_t w3 = (t[3] >> 39) | (t[4] << 12);
+++    memcpy(s, &w0, 8);
+++    memcpy(s + 8, &w1, 8);
+++    memcpy(s + 16, &w2, 8);
+++    memcpy(s + 24, &w3, 8);
+++}
+++
+++static inline void x25519_fe_add(x25519_fe out, const x25519_fe a, const x25519_fe b) {
+++    out[0] = a[0] + b[0];
+++    out[1] = a[1] + b[1];
+++    out[2] = a[2] + b[2];
+++    out[3] = a[3] + b[3];
+++    out[4] = a[4] + b[4];
+++}
+++
+++static inline void x25519_fe_sub(x25519_fe out, const x25519_fe a, const x25519_fe b) {
+++    out[0] = (a[0] + 0x1fffffffffffb4ULL) - b[0];
+++    out[1] = (a[1] + 0x1ffffffffffffcULL) - b[1];
+++    out[2] = (a[2] + 0x1ffffffffffffcULL) - b[2];
+++    out[3] = (a[3] + 0x1ffffffffffffcULL) - b[3];
+++    out[4] = (a[4] + 0x1ffffffffffffcULL) - b[4];
+++}
+++
+++static inline void x25519_fe_mul(x25519_fe out, const x25519_fe f, const x25519_fe g) {
+++    const uint64_t mask = (1ULL << 51) - 1;
+++    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+++    uint64_t g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3], g4 = g[4];
+++    uint64_t g1_19 = g1 * 19, g2_19 = g2 * 19, g3_19 = g3 * 19, g4_19 = g4 * 19;
+++
+++    x25519_u128 r0 = (x25519_u128)f0*g0 + (x25519_u128)f1*g4_19 + (x25519_u128)f2*g3_19 + (x25519_u128)f3*g2_19 + (x25519_u128)f4*g1_19;
+++    x25519_u128 r1 = (x25519_u128)f0*g1 + (x25519_u128)f1*g0    + (x25519_u128)f2*g4_19 + (x25519_u128)f3*g3_19 + (x25519_u128)f4*g2_19;
+++    x25519_u128 r2 = (x25519_u128)f0*g2 + (x25519_u128)f1*g1    + (x25519_u128)f2*g0    + (x25519_u128)f3*g4_19 + (x25519_u128)f4*g3_19;
+++    x25519_u128 r3 = (x25519_u128)f0*g3 + (x25519_u128)f1*g2    + (x25519_u128)f2*g1    + (x25519_u128)f3*g0    + (x25519_u128)f4*g4_19;
+++    x25519_u128 r4 = (x25519_u128)f0*g4 + (x25519_u128)f1*g3    + (x25519_u128)f2*g2    + (x25519_u128)f3*g1    + (x25519_u128)f4*g0;
+++
+++    uint64_t c;
+++    c = (uint64_t)(r0 >> 51); uint64_t o0 = (uint64_t)r0 & mask;
+++    r1 += c; c = (uint64_t)(r1 >> 51); uint64_t o1 = (uint64_t)r1 & mask;
+++    r2 += c; c = (uint64_t)(r2 >> 51); uint64_t o2 = (uint64_t)r2 & mask;
+++    r3 += c; c = (uint64_t)(r3 >> 51); uint64_t o3 = (uint64_t)r3 & mask;
+++    r4 += c; c = (uint64_t)(r4 >> 51); uint64_t o4 = (uint64_t)r4 & mask;
+++    o0 += c * 19;
+++    c = o0 >> 51; o0 &= mask; o1 += c;
+++
+++    out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3; out[4] = o4;
+++}
+++
+++static inline void x25519_fe_sq(x25519_fe out, const x25519_fe f) {
+++    const uint64_t mask = (1ULL << 51) - 1;
+++    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+++    uint64_t f0_2 = f0 * 2, f1_2 = f1 * 2;
+++    uint64_t f1_38 = f1 * 38, f2_38 = f2 * 38, f3_38 = f3 * 38, f4_19 = f4 * 19, f3_19 = f3 * 19;
+++
+++    x25519_u128 r0 = (x25519_u128)f0*f0   + (x25519_u128)f1_38*f4 + (x25519_u128)f2_38*f3;
+++    x25519_u128 r1 = (x25519_u128)f0_2*f1 + (x25519_u128)f2_38*f4 + (x25519_u128)f3_19*f3;
+++    x25519_u128 r2 = (x25519_u128)f0_2*f2 + (x25519_u128)f1*f1    + (x25519_u128)f3_38*f4;
+++    x25519_u128 r3 = (x25519_u128)f0_2*f3 + (x25519_u128)f1_2*f2  + (x25519_u128)f4_19*f4;
+++    x25519_u128 r4 = (x25519_u128)f0_2*f4 + (x25519_u128)f1_2*f3  + (x25519_u128)f2*f2;
+++
+++    uint64_t c;
+++    c = (uint64_t)(r0 >> 51); uint64_t o0 = (uint64_t)r0 & mask;
+++    r1 += c; c = (uint64_t)(r1 >> 51); uint64_t o1 = (uint64_t)r1 & mask;
+++    r2 += c; c = (uint64_t)(r2 >> 51); uint64_t o2 = (uint64_t)r2 & mask;
+++    r3 += c; c = (uint64_t)(r3 >> 51); uint64_t o3 = (uint64_t)r3 & mask;
+++    r4 += c; c = (uint64_t)(r4 >> 51); uint64_t o4 = (uint64_t)r4 & mask;
+++    o0 += c * 19;
+++    c = o0 >> 51; o0 &= mask; o1 += c;
+++
+++    out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3; out[4] = o4;
+++}
+++
+++static inline void x25519_fe_mul121666(x25519_fe out, const x25519_fe f) {
+++    const uint64_t mask = (1ULL << 51) - 1;
+++    x25519_u128 r0 = (x25519_u128)f[0] * 121666;
+++    x25519_u128 r1 = (x25519_u128)f[1] * 121666;
+++    x25519_u128 r2 = (x25519_u128)f[2] * 121666;
+++    x25519_u128 r3 = (x25519_u128)f[3] * 121666;
+++    x25519_u128 r4 = (x25519_u128)f[4] * 121666;
+++    uint64_t c;
+++    c = (uint64_t)(r0 >> 51); uint64_t o0 = (uint64_t)r0 & mask;
+++    r1 += c; c = (uint64_t)(r1 >> 51); uint64_t o1 = (uint64_t)r1 & mask;
+++    r2 += c; c = (uint64_t)(r2 >> 51); uint64_t o2 = (uint64_t)r2 & mask;
+++    r3 += c; c = (uint64_t)(r3 >> 51); uint64_t o3 = (uint64_t)r3 & mask;
+++    r4 += c; c = (uint64_t)(r4 >> 51); uint64_t o4 = (uint64_t)r4 & mask;
+++    o0 += c * 19;
+++    c = o0 >> 51; o0 &= mask; o1 += c;
+++    out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3; out[4] = o4;
+++}
+++
+++static void x25519_fe_invert(x25519_fe out, const x25519_fe z) {
+++    x25519_fe t0, t1, t2, t3;
+++    int i;
+++    x25519_fe_sq(t0, z);
+++    x25519_fe_sq(t1, t0);
+++    x25519_fe_sq(t1, t1);
+++    x25519_fe_mul(t1, z, t1);
+++    x25519_fe_mul(t0, t0, t1);
+++    x25519_fe_sq(t2, t0);
+++    x25519_fe_mul(t1, t1, t2);
+++    x25519_fe_sq(t2, t1);
+++    for (i = 1; i < 5; i++) x25519_fe_sq(t2, t2);
+++    x25519_fe_mul(t1, t2, t1);
+++    x25519_fe_sq(t2, t1);
+++    for (i = 1; i < 10; i++) x25519_fe_sq(t2, t2);
+++    x25519_fe_mul(t2, t2, t1);
+++    x25519_fe_sq(t3, t2);
+++    for (i = 1; i < 20; i++) x25519_fe_sq(t3, t3);
+++    x25519_fe_mul(t2, t3, t2);
+++    x25519_fe_sq(t2, t2);
+++    for (i = 1; i < 10; i++) x25519_fe_sq(t2, t2);
+++    x25519_fe_mul(t1, t2, t1);
+++    x25519_fe_sq(t2, t1);
+++    for (i = 1; i < 50; i++) x25519_fe_sq(t2, t2);
+++    x25519_fe_mul(t2, t2, t1);
+++    x25519_fe_sq(t3, t2);
+++    for (i = 1; i < 100; i++) x25519_fe_sq(t3, t3);
+++    x25519_fe_mul(t2, t3, t2);
+++    x25519_fe_sq(t2, t2);
+++    for (i = 1; i < 50; i++) x25519_fe_sq(t2, t2);
+++    x25519_fe_mul(t1, t2, t1);
+++    x25519_fe_sq(t1, t1);
+++    for (i = 1; i < 5; i++) x25519_fe_sq(t1, t1);
+++    x25519_fe_mul(out, t1, t0);
+++}
+++
+++static inline void x25519_cswap(x25519_fe a, x25519_fe b, uint64_t swap) {
+++    uint64_t m = -swap;
+++    for (int i = 0; i < 5; i++) {
+++        uint64_t t = m & (a[i] ^ b[i]);
+++        a[i] ^= t;
+++        b[i] ^= t;
+++    }
+++}
+++
+++static void fast_x25519_scalarmult(unsigned char out[32], const unsigned char scalar[32], const unsigned char point[32]) {
+++    uint8_t e[32];
+++    memcpy(e, scalar, 32);
+++    e[0] &= 248;
+++    e[31] &= 127;
+++    e[31] |= 64;
+++
+++    x25519_fe x1, x2 = {1,0,0,0,0}, z2 = {0,0,0,0,0}, x3, z3 = {1,0,0,0,0}, tmp0, tmp1;
+++    x25519_fe_frombytes(x1, point);
+++    memcpy(x3, x1, sizeof(x25519_fe));
+++
+++    uint64_t swap = 0;
+++    for (int pos = 254; pos >= 0; pos--) {
+++        uint64_t b = (e[pos >> 3] >> (pos & 7)) & 1;
+++        swap ^= b;
+++        x25519_cswap(x2, x3, swap);
+++        x25519_cswap(z2, z3, swap);
+++        swap = b;
+++
+++        x25519_fe_sub(tmp0, x3, z3);
+++        x25519_fe_sub(tmp1, x2, z2);
+++        x25519_fe_add(x2, x2, z2);
+++        x25519_fe_add(z2, x3, z3);
+++        x25519_fe_mul(z3, tmp0, x2);
+++        x25519_fe_mul(z2, z2, tmp1);
+++        x25519_fe_sq(tmp0, tmp1);
+++        x25519_fe_sq(tmp1, x2);
+++        x25519_fe_add(x3, z3, z2);
+++        x25519_fe_sub(z2, z3, z2);
+++        x25519_fe_mul(x2, tmp1, tmp0);
+++        x25519_fe_sub(tmp1, tmp1, tmp0);
+++        x25519_fe_sq(z2, z2);
+++        x25519_fe_mul121666(z3, tmp1);
+++        x25519_fe_sq(x3, x3);
+++        x25519_fe_add(tmp0, tmp0, z3);
+++        x25519_fe_mul(z3, x1, z2);
+++        x25519_fe_mul(z2, tmp1, tmp0);
+++    }
+++    x25519_cswap(x2, x3, swap);
+++    x25519_cswap(z2, z3, swap);
+++    x25519_fe_invert(z2, z2);
+++    x25519_fe_mul(x2, x2, z2);
+++    x25519_fe_tobytes(out, x2);
+++}
+++*/
+++import "C"
+++
++ import (
++-	"crypto/internal/edwards25519/field"
++ 	"crypto/internal/randutil"
++ 	"errors"
++ 	"io"
+++	"unsafe"
++ )
++ 
++ var (
++@@ -84,53 +316,5 @@
++ }
++ 
++ func x25519ScalarMult(dst, scalar, point []byte) {
++-	var e [32]byte
++-
++-	copy(e[:], scalar[:])
++-	e[0] &= 248
++-	e[31] &= 127
++-	e[31] |= 64
++-
++-	var x1, x2, z2, x3, z3, tmp0, tmp1 field.Element
++-	x1.SetBytes(point[:])
++-	x2.One()
++-	x3.Set(&x1)
++-	z3.One()
++-
++-	swap := 0
++-	for pos := 254; pos >= 0; pos-- {
++-		b := e[pos/8] >> uint(pos&7)
++-		b &= 1
++-		swap ^= int(b)
++-		x2.Swap(&x3, swap)
++-		z2.Swap(&z3, swap)
++-		swap = int(b)
++-
++-		tmp0.Subtract(&x3, &z3)
++-		tmp1.Subtract(&x2, &z2)
++-		x2.Add(&x2, &z2)
++-		z2.Add(&x3, &z3)
++-		z3.Multiply(&tmp0, &x2)
++-		z2.Multiply(&z2, &tmp1)
++-		tmp0.Square(&tmp1)
++-		tmp1.Square(&x2)
++-		x3.Add(&z3, &z2)
++-		z2.Subtract(&z3, &z2)
++-		x2.Multiply(&tmp1, &tmp0)
++-		tmp1.Subtract(&tmp1, &tmp0)
++-		z2.Square(&z2)
++-
++-		z3.Mult32(&tmp1, 121666)
++-		x3.Square(&x3)
++-		tmp0.Add(&tmp0, &z3)
++-		z3.Multiply(&x1, &z2)
++-		z2.Multiply(&tmp1, &tmp0)
++-	}
++-
++-	x2.Swap(&x3, swap)
++-	z2.Swap(&z3, swap)
++-
++-	z2.Invert(&z2)
++-	x2.Multiply(&x2, &z2)
++-	copy(dst[:], x2.Bytes())
+++	C.fast_x25519_scalarmult((*C.uchar)(unsafe.Pointer(&dst[0])), (*C.uchar)(unsafe.Pointer(&scalar[0])), (*C.uchar)(unsafe.Pointer(&point[0])))
++ }

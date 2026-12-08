@@ -1,0 +1,687 @@
+diff --git a/build/decode_equivalence_test.go.txt b/build/decode_equivalence_test.go.txt
+new file mode 100644
+index 0000000..4ce00f6
+--- /dev/null
++++ b/build/decode_equivalence_test.go.txt
+@@ -0,0 +1,76 @@
++package isupipe
++
++import (
++	"encoding/json"
++	"math/rand"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++var strs = []string{"", "abc", "日本語テキスト", "<script>&\"\\\n\t ", "a\x00b", "\xff\xfe", strings.Repeat("長い", 300)}
++
++func fill(v reflect.Value, r *rand.Rand, depth int) {
++	switch v.Kind() {
++	case reflect.Ptr:
++		if r.Intn(5) == 0 || depth > 4 {
++			return
++		}
++		v.Set(reflect.New(v.Type().Elem()))
++		fill(v.Elem(), r, depth+1)
++	case reflect.Struct:
++		for i := 0; i < v.NumField(); i++ {
++			if v.Type().Field(i).IsExported() {
++				fill(v.Field(i), r, depth+1)
++			}
++		}
++	case reflect.Slice:
++		if depth > 4 {
++			return
++		}
++		n := r.Intn(4)
++		s := reflect.MakeSlice(v.Type(), n, n)
++		for i := 0; i < n; i++ {
++			fill(s.Index(i), r, depth+1)
++		}
++		v.Set(s)
++	case reflect.String:
++		v.SetString(strs[r.Intn(len(strs))])
++	case reflect.Int, reflect.Int64, reflect.Int32:
++		v.SetInt(r.Int63() - r.Int63())
++	case reflect.Float64:
++		v.SetFloat(r.NormFloat64() * 1e6)
++	case reflect.Bool:
++		v.SetBool(r.Intn(2) == 0)
++	}
++}
++
++func TestDecodeEquivalence(t *testing.T) {
++	types := []any{[]*Livecomment{}, []LivecommentReport{}, []*NGWord{}, []*Livestream{}, (*Livestream)(nil), PaymentResult{}, LivestreamStatistics{}, UserStatistics{}, []Reaction{}, (*TagsResponse)(nil), User{}, []*User{}, PostIconResponse{}, InitializeResponse{}, Theme{}, Livecomment{}}
++	r := rand.New(rand.NewSource(1))
++	for _, proto := range types {
++		typ := reflect.TypeOf(proto)
++		for i := 0; i < 300; i++ {
++			src := reflect.New(typ).Elem()
++			fill(src, r, 0)
++			b, _ := json.Marshal(src.Interface())
++			inputs := [][]byte{b, append(b, '\n'), append(append([]byte{}, b...), []byte(" {}")...)}
++			if len(b) > 2 {
++				inputs = append(inputs, b[:len(b)/2], []byte(strings.Replace(string(b), ":", ":\"x", 1)))
++			}
++			inputs = append(inputs, []byte("null"), []byte(""), []byte("[]"), []byte("{}"))
++			for _, in := range inputs {
++				a := reflect.New(typ)
++				c := reflect.New(typ)
++				errA := json.NewDecoder(strings.NewReader(string(in))).Decode(a.Interface())
++				errC := newJSONDecoder(strings.NewReader(string(in))).Decode(c.Interface())
++				if (errA == nil) != (errC == nil) || (errA != nil && errA.Error() != errC.Error()) {
++					t.Fatalf("%T err mismatch std=%v new=%v in=%q", proto, errA, errC, in)
++				}
++				if errA == nil && !reflect.DeepEqual(a.Interface(), c.Interface()) {
++					t.Fatalf("%T value mismatch in=%q\nstd=%#v\nnew=%#v", proto, in, a.Elem().Interface(), c.Elem().Interface())
++				}
++			}
++		}
++	}
++}
+diff --git a/build/overlay/rsa.patch b/build/overlay/rsa.patch
+new file mode 100644
+index 0000000..d88d142
+--- /dev/null
++++ b/build/overlay/rsa.patch
+@@ -0,0 +1,47 @@
++--- rsa.go
+++++ rsa.go
++@@ -26,6 +26,8 @@
++ package rsa
++ 
++ import (
+++	"sync"
+++	"sync/atomic"
++ 	"crypto"
++ 	"crypto/internal/bigmod"
++ 	"crypto/internal/boring"
++@@ -482,7 +484,7 @@
++ 	// NewModulusFromBig call, because PublicKey doesn't have a Precomputed
++ 	// field. If performance becomes an issue, consider placing a private
++ 	// sync.Once on PublicKey to compute this.
++-	N, err := bigmod.NewModulusFromBig(pub.N)
+++	N, err := cachedPublicModulus(pub.N)
++ 	if err != nil {
++ 		return nil, err
++ 	}
++@@ -779,3 +781,26 @@
++ 
++ 	return rest[index+1:], nil
++ }
+++
+++// publicModulusCache caches the (immutable) Montgomery modulus derived from
+++// public key moduli. Computing it dominates RSA verification cost; the result
+++// is purely a function of N, so caching does not change any output.
+++var publicModulusCache sync.Map // string(N bytes) -> *bigmod.Modulus
+++var publicModulusCacheLen atomic.Int64
+++
+++func cachedPublicModulus(n *big.Int) (*bigmod.Modulus, error) {
+++	key := string(n.Bytes())
+++	if v, ok := publicModulusCache.Load(key); ok {
+++		return v.(*bigmod.Modulus), nil
+++	}
+++	N, err := bigmod.NewModulusFromBig(n)
+++	if err != nil {
+++		return nil, err
+++	}
+++	if publicModulusCacheLen.Load() < 1024 {
+++		if _, loaded := publicModulusCache.LoadOrStore(key, N); !loaded {
+++			publicModulusCacheLen.Add(1)
+++		}
+++	}
+++	return N, nil
+++}
+diff --git a/cmd/bench/benchmarker.go b/cmd/bench/benchmarker.go
+index 9569d8b..22d04b0 100644
+--- a/cmd/bench/benchmarker.go
++++ b/cmd/bench/benchmarker.go
+@@ -92,6 +92,22 @@ type benchmarker struct {
+ 	scenarioCounter *score.Score
+ 
+ 	startAt time.Time
++
++	// semaphore解放時に負荷投入ループを起こすための通知 (busy loop回避)
++	kick chan struct{}
++}
++
++// release はセマフォを解放し、負荷投入ループに空きができたことを通知する
++func (b *benchmarker) release(sem *semaphore.Weighted, n int64) {
++	sem.Release(n)
++	b.notify()
++}
++
++func (b *benchmarker) notify() {
++	select {
++	case b.kick <- struct{}{}:
++	default:
++	}
+ }
+ 
+ func powWeightSize(m int) int64 {
+@@ -140,6 +156,7 @@ func newBenchmarker(ctx context.Context, contestantLogger *zap.Logger) *benchmar
+ 		spamPool:               spamPool,
+ 		startAt:                time.Now(),
+ 		scenarioCounter:        score.NewScore(ctx),
++		kick:                   make(chan struct{}, 1),
+ 	}
+ }
+ 
+@@ -228,7 +245,7 @@ func (b *benchmarker) loadAttackHTTPClient() *http.Client {
+ }
+ 
+ func (b *benchmarker) loadAttack(ctx context.Context, asize int64, httpClient *http.Client, loadLimiter *rate.Limiter) error {
+-	defer b.attackSem.Release(asize)
++	defer b.release(b.attackSem, asize)
+ 
+ 	defer b.scenarioCounter.Add(DnsWaterTortureAttackScenario)
+ 	if err := scenario.DnsWaterTortureAttackScenario(ctx, httpClient, loadLimiter); err != nil {
+@@ -257,6 +274,7 @@ loop:
+ 				if new != b.attackParallelis {
+ 					b.contestantLogger.Info("DNS水責め負荷が上昇します", zap.Int("parallelis", new))
+ 					b.attackParallelis = new
++					b.notify()
+ 				}
+ 			}
+ 		case <-ctx.Done():
+@@ -266,7 +284,7 @@ loop:
+ }
+ 
+ func (b *benchmarker) loadStreamer(ctx context.Context) error {
+-	defer b.streamerSem.Release(1)
++	defer b.release(b.streamerSem, 1)
+ 
+ 	if err := scenario.BasicStreamerColdReserveScenario(ctx, b.contestantLogger, b.streamerClientPool, b.livestreamPool); err != nil {
+ 		b.scenarioCounter.Add(BasicStreamerColdReserveFail)
+@@ -279,7 +297,7 @@ func (b *benchmarker) loadStreamer(ctx context.Context) error {
+ 
+ // moderateが成功するなら可能な限り高速にmoderationしなければならない
+ func (b *benchmarker) loadModerator(ctx context.Context) error {
+-	defer b.moderatorSem.Release(1)
++	defer b.release(b.moderatorSem, 1)
+ 
+ 	if err := scenario.BasicStreamerModerateScenario(ctx, b.contestantLogger, b.streamerClientPool); err != nil {
+ 		b.scenarioCounter.Add(BasicStreamerModerateScenarioFail)
+@@ -290,7 +308,7 @@ func (b *benchmarker) loadModerator(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadViewer(ctx context.Context) error {
+-	defer b.viewerSem.Release(1)
++	defer b.release(b.viewerSem, 1)
+ 
+ 	if err := scenario.BasicViewerScenario(ctx, b.contestantLogger, b.viewerClientPool, b.livestreamPool); err != nil {
+ 		b.scenarioCounter.Add(BasicViewerScenarioFail)
+@@ -301,7 +319,7 @@ func (b *benchmarker) loadViewer(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadViewerReport(ctx context.Context) error {
+-	defer b.viewerReportSem.Release(1)
++	defer b.release(b.viewerReportSem, 1)
+ 
+ 	time.Sleep(1 * time.Second) // XXX: report回りすぎ抑止
+ 	if err := scenario.BasicViewerReportScenario(ctx, b.contestantLogger, b.viewerClientPool, b.spamPool); err != nil {
+@@ -313,7 +331,7 @@ func (b *benchmarker) loadViewerReport(ctx context.Context) error {
+ }
+ 
+ func (b *benchmarker) loadSpammer(ctx context.Context) error {
+-	defer b.spammerSem.Release(1)
++	defer b.release(b.spammerSem, 1)
+ 
+ 	var spammerGrp sync.WaitGroup
+ 
+@@ -359,6 +377,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 	loadAttackLimiter := rate.NewLimiter(rate.Limit(3000), 1)
+ 	go func() { b.loadAttackCoordinator(ctx) }()
+ 
++	b.notify()
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+@@ -368,8 +387,12 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 			b.contestantLogger.Warn("仕様違反が検出されたため、ベンチマーク走行を中断します")
+ 			lgr.Warnf("仕様違反エラー: %s", err.Error())
+ 			return err
+-		default:
++		case <-b.kick:
++		}
++		for {
++			launched := false
+ 			if ok := b.streamerSem.TryAcquire(1); ok {
++				launched = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -377,6 +400,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.viewerSem.TryAcquire(1); ok {
++				launched = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -384,6 +408,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.viewerReportSem.TryAcquire(1); ok {
++				launched = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -391,6 +416,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.moderatorSem.TryAcquire(1); ok {
++				launched = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -398,6 +424,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 				}()
+ 			}
+ 			if ok := b.spammerSem.TryAcquire(1); ok {
++				launched = true
+ 				wg.Add(1)
+ 				go func() {
+ 					defer wg.Done()
+@@ -406,6 +433,7 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 			}
+ 			asize := int64(512.0 / float64(b.attackParallelis))
+ 			if ok := b.attackSem.TryAcquire(asize); ok {
++				launched = true
+ 				wg.Add(1)
+ 				asize := asize
+ 				go func() {
+@@ -413,6 +441,9 @@ func (b *benchmarker) run(ctx context.Context) error {
+ 					b.loadAttack(childCtx, asize, loadAttackHTTPClient, loadAttackLimiter)
+ 				}()
+ 			}
++			if !launched {
++				break
++			}
+ 		}
+ 	}
+ }
+diff --git a/cmd/bench/main.go b/cmd/bench/main.go
+index c7f5daa..66115ee 100644
+--- a/cmd/bench/main.go
++++ b/cmd/bench/main.go
+@@ -4,6 +4,7 @@ import (
+ 	"log"
+ 	"math/rand"
+ 	"os"
++	"runtime/debug"
+ 	"time"
+ 
+ 	"github.com/urfave/cli"
+@@ -15,6 +16,13 @@ func init() {
+ }
+ 
+ func main() {
++	// GC 頻度を下げてベンチマーカー自身の CPU 消費を抑える (挙動には影響しない)
++	if os.Getenv("GOGC") == "" {
++		debug.SetGCPercent(400)
++	}
++	if os.Getenv("GOMEMLIMIT") == "" {
++		debug.SetMemoryLimit(2 << 30)
++	}
+ 	os.Exit(cliMain())
+ }
+ 
+diff --git a/go.mod b/go.mod
+index a65e7e8..26202cb 100644
+--- a/go.mod
++++ b/go.mod
+@@ -29,6 +29,7 @@ require (
+ 	github.com/gabriel-vasile/mimetype v1.4.2 // indirect
+ 	github.com/go-playground/locales v0.14.1 // indirect
+ 	github.com/go-playground/universal-translator v0.18.1 // indirect
++	github.com/goccy/go-json v0.10.2 // indirect
+ 	github.com/gorilla/websocket v1.2.0 // indirect
+ 	github.com/jmespath/go-jmespath v0.4.0 // indirect
+ 	github.com/kr/pretty v0.2.1 // indirect
+diff --git a/go.sum b/go.sum
+index 4f14e7c..835eea9 100644
+--- a/go.sum
++++ b/go.sum
+@@ -25,6 +25,8 @@ github.com/go-playground/universal-translator v0.18.1 h1:Bcnm0ZwsGyWbCzImXv+pAJn
+ github.com/go-playground/universal-translator v0.18.1/go.mod h1:xekY+UJKNuX9WP91TpwSH2VMlDf28Uj24BCp08ZFTUY=
+ github.com/go-playground/validator/v10 v10.16.0 h1:x+plE831WK4vaKHO/jpgUGsvLKIqRRkz6M78GuJAfGE=
+ github.com/go-playground/validator/v10 v10.16.0/go.mod h1:9iXMNT7sEkjXb0I+enO7QXmzG6QCsPWY4zveKFVRSyU=
++github.com/goccy/go-json v0.10.2 h1:CrxCmQqYDkv1z7lO7Wbh2HN93uovUHgrECaO5ZrCXAU=
++github.com/goccy/go-json v0.10.2/go.mod h1:6MelG93GURQebXPDq3khkgXZkazVtN9CRI+MGFi0w8I=
+ github.com/golang-jwt/jwt v3.2.2+incompatible h1:IfV12K8xAKAnZqdXVzCZ+TOjboZ2keLg81eXfW3O+oY=
+ github.com/golang-jwt/jwt v3.2.2+incompatible/go.mod h1:8pz2t5EyA70fFQQSrl6XZXzqecmYZeUEB8OUGHkxJ+I=
+ github.com/gorilla/websocket v1.2.0 h1:VJtLvh6VQym50czpZzx07z/kw9EgAxI3x1ZB8taTMQQ=
+diff --git a/isupipe/client_initialize.go b/isupipe/client_initialize.go
+index 10036e1..25631ab 100644
+--- a/isupipe/client_initialize.go
++++ b/isupipe/client_initialize.go
+@@ -2,7 +2,6 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -38,7 +37,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
+ 	}()
+ 
+ 	var initializeResp *InitializeResponse
+-	if json.NewDecoder(resp.Body).Decode(&initializeResp); err != nil {
++	if newJSONDecoder(resp.Body).Decode(&initializeResp); err != nil {
+ 		return nil, fmt.Errorf("initializeのJSONのdecodeに失敗しました %v", err)
+ 	}
+ 	if err := ValidateResponse(req, initializeResp); err != nil {
+diff --git a/isupipe/client_livecomment.go b/isupipe/client_livecomment.go
+index 39b488d..bff932e 100644
+--- a/isupipe/client_livecomment.go
++++ b/isupipe/client_livecomment.go
+@@ -100,7 +100,7 @@ func (c *Client) GetLivecomments(ctx context.Context, livestreamID int64, stream
+ 
+ 	livecomments := []*Livecomment{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecomments); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livecomments); err != nil {
+ 			return livecomments, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -143,7 +143,7 @@ func (c *Client) GetLivecommentReports(ctx context.Context, livestreamID int64,
+ 
+ 	reports := []LivecommentReport{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reports); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&reports); err != nil {
+ 			return reports, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -186,7 +186,7 @@ func (c *Client) GetNgwords(ctx context.Context, livestreamID int64, streamerNam
+ 
+ 	var ngwords []*NGWord
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&ngwords); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&ngwords); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -238,7 +238,7 @@ func (c *Client) PostLivecomment(ctx context.Context, livestreamID int64, stream
+ 
+ 	var livecommentResponse *PostLivecommentResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentResponse); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livecommentResponse); err != nil {
+ 			return nil, 0, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -283,7 +283,7 @@ func (c *Client) ReportLivecomment(ctx context.Context, livestreamID int64, stre
+ 
+ 	var livecommentReport *LivecommentReport
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livecommentReport); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livecommentReport); err != nil {
+ 			return bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -336,7 +336,7 @@ func (c *Client) Moderate(ctx context.Context, livestreamID int64, streamerName
+ 
+ 	var moderateResp *ModerateResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&moderateResp); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&moderateResp); err != nil {
+ 			return bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_livestream.go b/isupipe/client_livestream.go
+index 842a045..049c0ff 100644
+--- a/isupipe/client_livestream.go
++++ b/isupipe/client_livestream.go
+@@ -77,7 +77,7 @@ func (c *Client) GetLivestream(
+ 
+ 	var livestream *Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livestream); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -129,7 +129,7 @@ func (c *Client) SearchLivestreams(
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livestreams); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -168,7 +168,7 @@ func (c *Client) GetMyLivestreams(ctx context.Context, opts ...ClientOption) ([]
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livestreams); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -207,7 +207,7 @@ func (c *Client) GetUserLivestreams(ctx context.Context, username string, opts .
+ 
+ 	var livestreams []*Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestreams); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livestreams); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -254,7 +254,7 @@ func (c *Client) ReserveLivestream(ctx context.Context, streamerName string, r *
+ 
+ 	var livestream *Livestream
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&livestream); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&livestream); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_payment.go b/isupipe/client_payment.go
+index 6681241..c1d170e 100644
+--- a/isupipe/client_payment.go
++++ b/isupipe/client_payment.go
+@@ -2,7 +2,6 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"io"
+ 	"net/http"
+ )
+@@ -28,7 +27,7 @@ func (c *Client) GetPaymentResult(ctx context.Context) (*PaymentResult, error) {
+ 	}()
+ 
+ 	var paymentResp *PaymentResult
+-	if json.NewDecoder(resp.Body).Decode(&paymentResp); err != nil {
++	if newJSONDecoder(resp.Body).Decode(&paymentResp); err != nil {
+ 		return nil, err
+ 	}
+ 
+diff --git a/isupipe/client_reaction.go b/isupipe/client_reaction.go
+index fcd4960..d61ed69 100644
+--- a/isupipe/client_reaction.go
++++ b/isupipe/client_reaction.go
+@@ -60,7 +60,7 @@ func (c *Client) GetReactions(ctx context.Context, livestreamID int64, streamerN
+ 
+ 	reactions := []Reaction{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reactions); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&reactions); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -108,7 +108,7 @@ func (c *Client) PostReaction(ctx context.Context, livestreamID int64, streamerN
+ 
+ 	reaction := &Reaction{}
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&reaction); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&reaction); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/client_stats.go b/isupipe/client_stats.go
+index 148d08a..d8764a0 100644
+--- a/isupipe/client_stats.go
++++ b/isupipe/client_stats.go
+@@ -2,7 +2,6 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -55,7 +54,7 @@ func (c *Client) GetUserStatistics(ctx context.Context, username string, opts ..
+ 
+ 	var stats *UserStatistics
+ 	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++		if newJSONDecoder(resp.Body).Decode(&stats); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -97,7 +96,7 @@ func (c *Client) GetLivestreamStatistics(ctx context.Context, livestreamID int64
+ 
+ 	var stats *LivestreamStatistics
+ 	if resp.StatusCode == defaultStatusCode {
+-		if json.NewDecoder(resp.Body).Decode(&stats); err != nil {
++		if newJSONDecoder(resp.Body).Decode(&stats); err != nil {
+ 			return nil, err
+ 		}
+ 
+diff --git a/isupipe/client_top.go b/isupipe/client_top.go
+index 62be51a..e0a1b4e 100644
+--- a/isupipe/client_top.go
++++ b/isupipe/client_top.go
+@@ -2,7 +2,6 @@ package isupipe
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"math/rand"
+@@ -50,7 +49,7 @@ func (c *Client) GetTagsWithUser(ctx context.Context, streamerName string, opts
+ 
+ 	var tags *TagsResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&tags); err != nil {
+ 			return nil, err
+ 		}
+ 
+@@ -88,7 +87,7 @@ func (c *Client) GetTags(ctx context.Context, opts ...ClientOption) (*TagsRespon
+ 
+ 	var tags *TagsResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&tags); err != nil {
+ 			return nil, err
+ 		}
+ 
+diff --git a/isupipe/client_user.go b/isupipe/client_user.go
+index 54d1267..d259920 100644
+--- a/isupipe/client_user.go
++++ b/isupipe/client_user.go
+@@ -76,7 +76,7 @@ func (c *Client) GetStreamerTheme(ctx context.Context, streamer *User, opts ...C
+ 
+ 	var theme *Theme
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&theme); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&theme); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -167,7 +167,7 @@ func (c *Client) PostIcon(ctx context.Context, r *PostIconRequest, opts ...Clien
+ 
+ 	var iconResp *PostIconResponse
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&iconResp); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&iconResp); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -206,7 +206,7 @@ func (c *Client) GetUser(ctx context.Context, username string, opts ...ClientOpt
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -244,7 +244,7 @@ func (c *Client) GetMe(ctx context.Context, opts ...ClientOption) (*User, error)
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+@@ -289,7 +289,7 @@ func (c *Client) Register(ctx context.Context, r *RegisterRequest, opts ...Clien
+ 
+ 	var user *User
+ 	if resp.StatusCode == defaultStatusCode {
+-		if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
++		if err := newJSONDecoder(resp.Body).Decode(&user); err != nil {
+ 			return nil, bencherror.NewHttpResponseError(err, req)
+ 		}
+ 
+diff --git a/isupipe/jsondecode.go b/isupipe/jsondecode.go
+new file mode 100644
+index 0000000..f3c7209
+--- /dev/null
++++ b/isupipe/jsondecode.go
+@@ -0,0 +1,46 @@
++package isupipe
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"sync"
++
++	gojson "github.com/goccy/go-json"
++)
++
++var decodeBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
++
++// jsonDecoder は json.NewDecoder(r).Decode(v) と同じ結果を返す高速版。
++// ボディを一括で読み込み非ストリームモードでデコードし、失敗時は
++// encoding/json のストリームデコーダで同じ入力を再デコードして結果(エラー内容)を揃える。
++type jsonDecoder struct{ r io.Reader }
++
++func newJSONDecoder(r io.Reader) jsonDecoder { return jsonDecoder{r: r} }
++
++func (d jsonDecoder) Decode(v any) error {
++	buf := decodeBufPool.Get().(*bytes.Buffer)
++	buf.Reset()
++	defer func() {
++		if buf.Cap() <= 1<<20 {
++			decodeBufPool.Put(buf)
++		}
++	}()
++	_, readErr := buf.ReadFrom(d.r)
++	if readErr == nil {
++		if err := gojson.Unmarshal(buf.Bytes(), v); err == nil {
++			return nil
++		}
++	}
++	// 失敗時: 読めたバイト列(+読み込みエラー)をそのまま従来の encoding/json ストリームデコーダに渡し、
++	// 元実装と完全に同じエラー(読み込みエラー/タイムアウト含む)を返す
++	var r io.Reader = bytes.NewReader(buf.Bytes())
++	if readErr != nil {
++		r = io.MultiReader(r, errReader{readErr})
++	}
++	return json.NewDecoder(r).Decode(v)
++}
++
++type errReader struct{ err error }
++
++func (e errReader) Read([]byte) (int, error) { return 0, e.err }

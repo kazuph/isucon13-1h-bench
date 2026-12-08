@@ -1,0 +1,6 @@
+{"turn":"p2-r0","model":"part1-winner-orig-bench","pass":true,"score":553193,"status":"baseline"}
+{"turn":"p2-t1","model":"gpt-6.2-astra","pass":true,"score":1085205,"diff":532012,"msgs":631,"peak":1107648,"status":"adopted"}
+{"turn":"p2-t2","model":"claude-opus-5-5","pass":true,"score":1171156,"diff":85951,"msgs":658,"elapsed_s":1982,"status":"adopted"}
+{"turn":"p2-t3","model":"gpt-6.2-sol","pass":true,"score":1200568,"diff":29412,"msgs":723,"elapsed_s":2777,"status":"adopted"}
+{"turn":"p2-t4","model":"claude-fable-5-2","pass":true,"score":1224639,"diff":24071,"msgs":673,"elapsed_s":2366,"status":"adopted"}
+{"turn":"p2-t5","model":"gemini-4-neon-high","pass":true,"score":1343064,"diff":118425,"msgs":737,"elapsed_s":2691,"status":"adopted"}
